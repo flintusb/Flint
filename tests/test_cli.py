@@ -2529,6 +2529,19 @@ def test_flash_records_history_for_skip_flashed(tmp_path, monkeypatch, capsys):
     assert fleet.was_recently_flashed(other, str(image)) is False
 
 
+def test_scan_rejects_bad_retries_before_enumerating_drives(monkeypatch):
+    """An invalid --retries is a usage error, not a silent fallback to 3."""
+    enumerated: list[int] = []
+    monkeypatch.setattr(
+        cli, "_detect_drives", lambda *a, **k: enumerated.append(1) or []
+    )
+
+    for value in ("abc", "0", "11", "-3"):
+        rc = cli._cmd_scan({"drive": "E:", "retries": value})
+        assert rc == cli.EXIT_USAGE
+    assert enumerated == []
+
+
 def test_copy_to_clipboard_caps_a_wedged_child(monkeypatch):
     """The clipboard hop must never be able to hang `flint report`."""
     seen: dict[str, object] = {}

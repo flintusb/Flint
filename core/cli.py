@@ -2318,7 +2318,9 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
     if opts.get("cancel") or opts.get("retry") or opts.get("run"):
         job_id = str(opts.get("job", "")).strip()
         if not job_id:
-            return _result("fail", "--job is required for --cancel/--retry", EXIT_USAGE)
+            return _result(
+                "fail", "--job is required for --cancel/--retry/--run", EXIT_USAGE
+            )
         path = jobs_dir / f"{job_id}.json"
         try:
             manifest = load_manifest(path)
@@ -2823,6 +2825,16 @@ def _cmd_scan(opts: dict[str, object]) -> int:
     missing = _missing(opts, "drive", "serial|letter|path")
     if missing:
         return _result("fail", missing, EXIT_USAGE)
+    # Validate --retries before enumerating drives: an unparsable value used
+    # to be silently coerced to 3 and an out-of-range one clamped to 10, so a
+    # typo produced a scan the caller never asked for.
+    retries_raw = str(opts.get("retries", "3")).strip()
+    try:
+        retries = int(retries_raw)
+    except ValueError:
+        return _result("fail", "--retries must be a number from 1 to 10", EXIT_USAGE)
+    if not 1 <= retries <= 10:
+        return _result("fail", "--retries must be a number from 1 to 10", EXIT_USAGE)
     drives = _detect_drives()
     drive = _resolve_drive(str(opts.get("drive", "")), drives)
     if drive is None:
@@ -2841,11 +2853,6 @@ def _cmd_scan(opts: dict[str, object]) -> int:
             "drive not found — run 'flint list' to see available drives",
             EXIT_USAGE,
         )
-    retries_raw = str(opts.get("retries", "3"))
-    try:
-        retries = max(1, min(10, int(retries_raw)))
-    except ValueError:
-        retries = 3
     _eprint(
         f"scanning "
         f"{drive.get('name') or drive.get('model') or drive['physical_path']}..."
