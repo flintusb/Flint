@@ -478,6 +478,39 @@ def test_verify_device_scan_full_drive(tmp_path):
     assert result["digest"] == hashlib.sha256(payload).hexdigest()
 
 
+def test_drive_health_summary_handles_both_bad_sector_shapes():
+    """verify_device reports raw offsets, whole_drive_scan dicts; both must
+    produce a percentage in [0, 100] (a raw-offset list used to yield a
+    negative "healthy" figure)."""
+    assert verify.drive_health_summary(
+        {"drive_size": 1_000_000, "bad_sectors": []}
+    ) == "100% healthy"
+
+    as_dicts = verify.drive_health_summary(
+        {
+            "drive_size": 1_000_000,
+            "bad_sectors": [{"offset": 0, "length": 4096}],
+        }
+    )
+    assert as_dicts.startswith("99.5904% healthy")
+
+    as_offsets = verify.drive_health_summary(
+        {"drive_size": 1_000_000, "bad_sectors": [0, 4096]}
+    )
+    assert as_offsets.startswith("99.1808% healthy")
+
+    # More unreadable bytes than the drive holds must not go negative.
+    overshoot = verify.drive_health_summary(
+        {"drive_size": 100, "bad_sectors": [0, 4096]}
+    )
+    assert overshoot.startswith("0.0000% healthy")
+
+    # A dict without a length still describes one bad sector.
+    assert verify.drive_health_summary(
+        {"drive_size": 1_000_000, "bad_sectors": [{"offset": 0}]}
+    ).startswith("99.5904% healthy")
+
+
 def test_verify_device_scan_full_drive_with_source(tmp_path):
     payload = _blob(300_000, seed=53)
     iso = tmp_path / "iso.bin"

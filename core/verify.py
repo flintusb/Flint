@@ -322,13 +322,21 @@ def drive_health_summary(result: dict[str, Any]) -> str:
     bad_sectors = result.get("bad_sectors", [])
     if drive_size <= 0:
         return "unknown"
+    # ``verify_device`` reports raw 4096-aligned offsets while
+    # ``whole_drive_scan`` reports {offset, length} dicts; both are accepted.
+    # An entry without a usable length still describes one bad sector, so it
+    # counts as SECTOR_SIZE rather than nothing.
     bad_bytes = sum(
-        (bs.get("length", 0) if isinstance(bs, dict) else 4096)
+        (bs.get("length") or SECTOR_SIZE if isinstance(bs, dict) else SECTOR_SIZE)
         for bs in bad_sectors
     ) if isinstance(bad_sectors, list) else 0
-    healthy_pct = (1.0 - bad_bytes / drive_size) * 100
     if bad_bytes == 0:
         return "100% healthy"
+    # Clamp: a list of offsets can describe more bytes than the drive holds
+    # (each failed chunk is counted whole), and a negative "healthy"
+    # percentage is never a useful report.
+    bad_bytes = min(bad_bytes, drive_size)
+    healthy_pct = (1.0 - bad_bytes / drive_size) * 100
     return f"{healthy_pct:.4f}% healthy ({len(bad_sectors)} bad region(s))"
 
 
