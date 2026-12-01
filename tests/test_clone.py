@@ -216,6 +216,33 @@ def test_clone_reports_readback_mismatch(monkeypatch):
     assert 2001 in closed and 2002 in closed
 
 
+def test_clone_reports_readback_length_mismatch(monkeypatch):
+    """A short/long read-back chunk is a mismatch too: the failure must name
+    the byte where the streams diverge, not raise NameError on an unbound
+    limit."""
+    payload = bytes(range(256)) * 400  # 102 400 bytes
+    fake = _FakeCopy(payload)
+    worker = _make_worker(fake)
+    _patch_kernel(monkeypatch)
+
+    original_readback = fake._read_target_chunk
+
+    def trailing_byte(handle, count):
+        data = original_readback(handle, count)
+        if data and len(data) < worker.CHUNK_SIZE:
+            return data + b"\x00"  # one byte longer than the source chunk
+        return data
+
+    worker._read_target_chunk = trailing_byte  # type: ignore[method-assign]
+    events = _run(worker)
+
+    assert events["done"][0][0] is False
+    assert (
+        f"clone verification failed at byte {len(payload):,}"
+        in events["done"][0][1]
+    )
+
+
 def test_clone_opens_letterless_drives_exclusively(monkeypatch):
     """B03: letterless source/target are opened with exclusive=True (the
     handle itself is the lock); with letters the volume locks do it and the

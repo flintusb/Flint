@@ -313,8 +313,10 @@ class CloneWorker(QThread):
             count = min(self.CHUNK_SIZE, source_end - checked)
             source_data = self._read_chunk(source, count)
             target_data = self._read_target_chunk(target, count)
+            # Bound before both checks: the length check below used a `limit`
+            # that was only assigned inside the content-mismatch branch.
+            limit = min(len(source_data), len(target_data))
             if source_data != target_data:
-                limit = min(len(source_data), len(target_data))
                 mismatch = next(
                     (
                         index
