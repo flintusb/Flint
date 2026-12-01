@@ -86,6 +86,12 @@ def compare_version(current: str, latest: str) -> int:
 
     current_segments = _segments(current)
     latest_segments = _segments(latest)
+    # Zero-pad to the same width first: comparing (2, 1) with (2, 1, 0) is
+    # a tuple-length comparison, which made "2.1" look *older* than
+    # "2.1.0" and offered an update for the version already installed.
+    width = max(len(current_segments), len(latest_segments))
+    current_segments += (0,) * (width - len(current_segments))
+    latest_segments += (0,) * (width - len(latest_segments))
     if latest_segments > current_segments:
         return -1
     if latest_segments < current_segments:

@@ -102,6 +102,11 @@ def test_compare_version():
     assert updates.compare_version("1.0.1", "1.0.0") == 1
     assert updates.compare_version("1.0.1", "1.10.0") == -1
     assert updates.compare_version("1.0.1", "1.0.1rc1") == 0
+    # L38: a shorter tag is the same version, not an older one.
+    assert updates.compare_version("2.1", "2.1.0") == 0
+    assert updates.compare_version("2.1.0", "2.1") == 0
+    assert updates.compare_version("2.1", "2.1.1") == -1
+    assert updates.compare_version("2.1.1", "2.1") == 1
 
 
 def test_version_from_tag():
