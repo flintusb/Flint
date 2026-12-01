@@ -1849,6 +1849,11 @@ def parse_queue_file(
                 line = line.lstrip("\ufeff")
                 if not line:
                     continue
+                if line.startswith("#"):
+                    # Full-line comment: documented as allowed, and never a
+                    # path. It used to fall through to the isfile() check
+                    # and emit a bogus "queue item not found" warning.
+                    continue
                 line = line.strip('"').strip("'")
                 if not line:
                     continue

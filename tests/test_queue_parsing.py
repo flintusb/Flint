@@ -29,8 +29,19 @@ def test_ignores_comments(tmp_path):
     img.write_bytes(b"data")
     q = tmp_path / "queue.txt"
     q.write_text("# comment\na.iso\n# another\n")
-    images, _warnings = parse_queue_file(str(q), base_dir=str(tmp_path))
+    images, warnings = parse_queue_file(str(q), base_dir=str(tmp_path))
     assert len(images) == 1
+    # A full-line comment is not a queue item: it must never be resolved as
+    # a path and reported as missing.
+    assert warnings == []
+
+
+def test_comment_only_file_is_empty_without_warnings(tmp_path):
+    q = tmp_path / "queue.txt"
+    q.write_text("# only comments here\n#\n   # indented\n")
+    images, warnings = parse_queue_file(str(q), base_dir=str(tmp_path))
+    assert images == []
+    assert warnings == []
 
 
 def test_strips_inline_comments(tmp_path):
