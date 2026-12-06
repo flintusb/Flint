@@ -284,8 +284,9 @@ def test_largest_iso_file_size_large_file(tmp_path):
 def test_largest_iso_file_size_udf_only(tmp_path):
     path = tmp_path / "udf.iso"
     path.write_bytes(b"\x00" * (2048 * 20))
-    assert iso.largest_iso_file_size(str(path)) == -1
+    # A-07: unknown is not "no large file"; callers must fail closed.
+    assert iso.largest_iso_file_size(str(path)) is None
 
 
 def test_largest_iso_file_size_missing(tmp_path):
-    assert iso.largest_iso_file_size(str(tmp_path / "nope.iso")) == -1
+    assert iso.largest_iso_file_size(str(tmp_path / "nope.iso")) is None

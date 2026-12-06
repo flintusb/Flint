@@ -300,3 +300,153 @@ def test_queue_persists_across_restart(qapp, tmp_path):
         assert w._queue_images() == [str(keep)]
     finally:
         w._shutdown()
+
+
+# --- A-06/A-07: queue items use the same writer plan as direct flash --------
+
+
+def _expert_settings(monkeypatch):
+    """Make ``_writer_plan`` see Expert mode without touching settings."""
+    from ui import window as window_mod
+
+    original_get = window_mod.settings.get
+
+    def _get(key, default=None):
+        if key == "expert_mode":
+            return True
+        return original_get(key, default)
+
+    monkeypatch.setattr(window_mod.settings, "get", _get)
+
+
+def test_queue_writer_plan_forwards_every_expert_option(
+    qapp, tmp_path, monkeypatch
+):
+    """A-06: persistence, WTG, TPM bypass and FAT32 reach queue writes."""
+    w = _make_window(qapp, tmp_path)
+    try:
+        _expert_settings(monkeypatch)
+        w._bad_block_retries_value = lambda: 3  # type: ignore[method-assign]
+        w._persistence_toggle.setChecked(True)
+        w._mode_combo.setCurrentIndex(w._mode_combo.findData("filecopy"))
+        w._filesystem_combo.setCurrentIndex(
+            w._filesystem_combo.findData("ntfs")
+        )
+        w._persistence_size.setText("2048")
+        w._persistence_unit.setCurrentIndex(
+            w._persistence_unit.findData("mb")
+        )
+        image = tmp_path / "linux.iso"
+        image.write_bytes(b"data")
+        w._queue_items = [str(image)]
+        w._queue_list.addItem(str(image))
+        w._queue_active = True
+        w._queue_index = 0
+        w._queue_flags = (True, False, False)
+        w._queue_flags_image = str(image)
+        captured: dict[str, object] = {}
+
+        def _begin(iso, drive_path, letters, kwargs, drive):
+            captured["iso"] = iso
+            captured["kwargs"] = dict(kwargs)
+
+        w._begin_write = _begin  # type: ignore[method-assign]
+
+        w._continue_queue_item(0, dict(FAKE))
+
+        kwargs = captured["kwargs"]
+        assert isinstance(kwargs, dict)
+        assert kwargs["persistence"] is True
+        assert kwargs["persistence_size_mb"] == 2048
+        assert kwargs["windows_to_go"] is False
+        assert kwargs["bypass_tpm"] is False
+        assert kwargs["filesystem"] == "ntfs"
+        assert kwargs["write_mode"] == "filecopy"
+
+        plan, problem = w._writer_plan(
+            str(image),
+            is_linux=True,
+            is_windows=False,
+            is_hybrid=False,
+        )
+        assert problem is None
+        assert plan is not None
+        assert kwargs == plan.kwargs
+    finally:
+        w._shutdown()
+
+
+def test_writer_plan_fat32_fails_closed_for_an_inspectable_image(
+    qapp, tmp_path, monkeypatch
+):
+    """A-07: the GUI refuses an unverifiable FAT32 file copy before writing."""
+    from ui import window as window_mod
+
+    w = _make_window(qapp, tmp_path)
+    try:
+        _expert_settings(monkeypatch)
+        w._filesystem_combo.setCurrentIndex(
+            w._filesystem_combo.findData("fat32")
+        )
+        w._mode_combo.setCurrentIndex(w._mode_combo.findData("filecopy"))
+        image = tmp_path / "linux.iso"
+        image.write_bytes(b"data")
+
+        monkeypatch.setattr(
+            window_mod.iso_mod, "largest_iso_file_size", lambda path: None
+        )
+        plan, problem = w._writer_plan(
+            str(image),
+            is_linux=True,
+            is_windows=False,
+            is_hybrid=False,
+        )
+        assert plan is None
+        assert problem is not None
+        assert "cannot be proven safe" in problem
+
+        monkeypatch.setattr(
+            window_mod.iso_mod,
+            "largest_iso_file_size",
+            lambda path: 0x1_0000_0000,
+        )
+        plan, problem = w._writer_plan(
+            str(image),
+            is_linux=True,
+            is_windows=False,
+            is_hybrid=False,
+        )
+        assert plan is None
+        assert problem is not None
+        assert "over 4 GiB" in problem
+    finally:
+        w._shutdown()
+
+
+def test_inline_queue_detection_only_defers_large_images(
+    qapp, tmp_path, monkeypatch
+):
+    """A-06: small fixtures stay synchronous; large ISOs probe off-thread."""
+    from ui import window as window_mod
+
+    w = _make_window(qapp, tmp_path)
+    try:
+        monkeypatch.setattr(
+            window_mod.iso_mod, "detect_linux_iso", lambda path: True
+        )
+        monkeypatch.setattr(
+            window_mod.iso_mod, "detect_windows_iso", lambda path: False
+        )
+        monkeypatch.setattr(
+            window_mod.iso_mod, "is_hybrid_iso", lambda path: False
+        )
+        small = tmp_path / "small.iso"
+        small.write_bytes(b"data")
+        assert w._inline_queue_flags(str(small)) == (True, False, False)
+
+        large = tmp_path / "large.iso"
+        with open(large, "wb") as handle:
+            handle.truncate(9 * 1024 * 1024)
+        assert w._inline_queue_flags(str(large)) is None
+    finally:
+        w._shutdown()

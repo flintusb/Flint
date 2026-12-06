@@ -215,6 +215,57 @@ def _zip_file(content: bytes) -> str:
     return path
 
 
+def test_payload_size_reads_plain_and_compressed_metadata(tmp_path):
+    """A-04: fit checks measure the bytes the write will produce."""
+    plain = tmp_path / "plain.img"
+    plain.write_bytes(b"x" * 1_234)
+    assert dc.payload_size(str(plain)) == 1_234
+
+    gz = tmp_path / "payload.img.gz"
+    gz.write_bytes(gzip.compress(b"y" * 4_096))
+    assert dc.payload_size(str(gz)) == 4_096
+
+    xz = tmp_path / "payload.img.xz"
+    xz.write_bytes(lzma.compress(b"z" * 5_000))
+    assert dc.payload_size(str(xz)) == 5_000
+
+
+def test_payload_size_uses_the_zip_entry_that_will_be_extracted(tmp_path):
+    """A-04: zip fit checks use the largest entry, not the archive size."""
+    import zipfile
+
+    archive = tmp_path / "payload.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("readme.txt", b"a" * 10)
+        zf.writestr("image.img", b"b" * 7_000)
+
+    assert dc.payload_size(str(archive)) == 7_000
+
+
+def test_payload_size_parses_a_zstd_frame_without_the_optional_package(
+    tmp_path,
+):
+    """A-04: the zstd parser is pure format parsing, not decompression."""
+    frame = (
+        bytes.fromhex("28b52ffd20")  # magic + single-segment descriptor
+        + bytes([5])  # frame content size
+        + bytes([0x29, 0x00, 0x00])  # last raw block, 5 bytes
+        + b"hello"
+    )
+    archive = tmp_path / "payload.img.zst"
+    archive.write_bytes(frame)
+
+    assert dc.payload_size(str(archive)) == 5
+
+
+def test_payload_size_returns_none_when_metadata_is_unusable(tmp_path):
+    broken = tmp_path / "broken.img.gz"
+    # A zero ISIZE is not a usable payload size (and cannot be a real gzip
+    # expansion), so callers must fall back to extracting and measuring.
+    broken.write_bytes(b"\x1f\x8b\x08\x00" + b"x" * 8 + b"\x00" * 4)
+    assert dc.payload_size(str(broken)) is None
+
+
 def test_zip_refuses_to_extract_without_free_space(monkeypatch):
     """10a: zip used to go straight to copyfileobj and only surface the
     problem as a bare "No space left on device" part-way through the

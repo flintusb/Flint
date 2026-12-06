@@ -35,11 +35,28 @@ class FleetSession:
     failed_count: int = 0
 
     def image_sizes(self) -> dict[str, int]:
-        return {
-            path: os.path.getsize(path)
-            for path in self.images
-            if os.path.isfile(path)
-        }
+        """Best-known payload size for every queued image.
+
+        A compressed image must be measured by its extracted payload, not
+        its archive size, or a stick can be selected that cannot hold the
+        write.  Formats with no usable size hint fall back to the archive
+        size here; every destructive caller re-checks the extracted file
+        before it starts writing.
+        """
+        from core.decompress import payload_size
+
+        sizes: dict[str, int] = {}
+        for path in self.images:
+            if not os.path.isfile(path):
+                continue
+            size = payload_size(path)
+            if size is None:
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+            sizes[path] = size
+        return sizes
 
     def fits_on_drive(self, image: str, drive: dict[str, Any]) -> bool:
         """The drive's reported capacity must hold the whole image.

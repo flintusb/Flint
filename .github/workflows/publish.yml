@@ -72,6 +72,9 @@ jobs:
       - name: Build with PyInstaller
         run: python -m PyInstaller --clean --noconfirm flint.spec
 
+      - name: Verify native writer is packaged
+        run: python tools/verify_frozen_native.py build/flint/Analysis-00.toc build/flint/PKG-00.toc
+
       - name: Sign executable
         if: ${{ env.WINDOWS_SIGNING_PFX != '' && env.WINDOWS_SIGNING_PASSWORD != '' }}
         shell: pwsh
@@ -266,7 +269,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist/
-          pattern: "{sdist,wheel-*}"
+          pattern: "{sdist,wheels}"
           merge-multiple: true
 
       - name: Publish to PyPI

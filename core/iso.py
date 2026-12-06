@@ -242,22 +242,24 @@ def list_iso_paths(path: str) -> set[str]:
     return out
 
 
-def largest_iso_file_size(path: str) -> int:
-    """Largest single file (bytes) in the ISO9660 tree, or -1 when the
-    image has no readable ISO9660 bridge (e.g. pure UDF).
+def largest_iso_file_size(path: str) -> int | None:
+    """Largest single file (bytes) in the ISO9660 tree.
 
-    Used as a pre-flight check for FAT32 targets, which cannot store files
-    over 4 GiB.
+    Returns ``None`` when the image has no readable ISO9660 bridge (for
+    example a pure-UDF image) or cannot be read.  Callers must treat that
+    as "unknown", not "no large file": a FAT32 pre-flight that silently
+    accepts an uninspectable image can partition the target and then fail
+    on a >4 GiB payload halfway through the copy.
     """
-    largest = -1
+    largest: int | None = None
     try:
         with open(path, "rb") as f:
             pvd = _read_logical(f, 16)
             if pvd[1:6] != _ISO9660_MARKER:
-                return -1
+                return None
             root = _parse_dir_record(pvd, _PVD_ROOT_RECORD_OFFSET)
             if root is None:
-                return -1
+                return None
             for _entry_path, rec in _walk_entries(
                 f,
                 root["extent"],
@@ -268,9 +270,9 @@ def largest_iso_file_size(path: str) -> int:
                 [_MAX_RECORDS],
             ):
                 if not rec["is_dir"]:
-                    largest = max(largest, rec["size"])
+                    largest = max(largest or 0, rec["size"])
     except OSError:
-        return -1
+        return None
     return largest
 
 

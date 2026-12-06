@@ -40,6 +40,15 @@ class JobManifest:
     state: str = "queued"
     checkpoint_bytes: int = 0
     error: str | None = None
+    # A-05: when the job was created from a compressed archive, source_*
+    # may describe the archive while the writer checkpoints the extracted
+    # payload.  payload_size is the authoritative written length; origin_*
+    # records the archive whose extraction it came from.  Older manifests
+    # leave these unset and keep the original one-identity behaviour.
+    payload_size: int | None = None
+    origin_path: str | None = None
+    origin_size: int | None = None
+    origin_sha256: str | None = None
     schema_version: int = JOB_SCHEMA_VERSION
 
     @classmethod
@@ -57,6 +66,8 @@ class JobManifest:
             raise ValueError("deployment job manifest is missing identity fields")
         # Unknown keys (e.g. older manifests carrying verification_bytes) are
         # ignored, so removing a field never breaks loading an old file.
+        payload_size = data.get("payload_size")
+        origin_size = data.get("origin_size")
         return cls(
             source_path=str(data["source_path"]),
             source_size=int(data["source_size"]),
@@ -68,6 +79,16 @@ class JobManifest:
             state=str(data.get("state") or "queued"),
             checkpoint_bytes=int(data.get("checkpoint_bytes") or 0),
             error=data.get("error"),
+            payload_size=int(payload_size) if payload_size is not None else None,
+            origin_path=(
+                str(data["origin_path"]) if data.get("origin_path") else None
+            ),
+            origin_size=int(origin_size) if origin_size is not None else None,
+            origin_sha256=(
+                str(data["origin_sha256"])
+                if data.get("origin_sha256")
+                else None
+            ),
             schema_version=JOB_SCHEMA_VERSION,
         )
 
@@ -81,8 +102,18 @@ class JobManifest:
         target_size: int,
         options: dict[str, Any],
         check_target_size: bool = True,
+        origin_path: str | None = None,
+        origin_size: int | None = None,
+        origin_sha256: str | None = None,
     ) -> None:
         """Raise ``ValueError`` unless the requested target is identical.
+
+        ``source_*`` describes the bytes being written now.  When both the
+        manifest and the caller know the original archive (``origin_*``),
+        that identity is compared instead of the payload path: extraction
+        puts the payload in a fresh temp directory, so its path cannot be
+        stable across attempts.  A recorded ``payload_size`` is still
+        checked against the extracted payload.
 
         ``check_target_size=False`` skips the capacity comparison. The
         detection layer reports capacity in whole GB (``size_gb``), so a
@@ -90,19 +121,47 @@ class JobManifest:
         to 1 GB; callers that hold only a detection-rounded value must
         opt out rather than fail a resume that is otherwise identical.
         """
-        checks = [
-            (os.path.abspath(source_path), os.path.abspath(self.source_path), "source path"),
-            (source_size, self.source_size, "source size"),
-            (source_sha256, self.source_sha256, "source hash"),
-            (target_fingerprint, self.target_fingerprint, "target identity"),
-        ]
+        checks: list[tuple[Any, Any, str]]
+        if origin_sha256 is not None and self.origin_sha256 is not None:
+            checks = [
+                (
+                    os.path.abspath(origin_path or ""),
+                    os.path.abspath(self.origin_path or ""),
+                    "source path",
+                ),
+                (origin_size, self.origin_size, "source size"),
+                (origin_sha256, self.origin_sha256, "source hash"),
+            ]
+            if (
+                self.payload_size is not None
+                and source_size != self.payload_size
+            ):
+                raise ValueError("cannot resume: source size changed")
+        else:
+            checks = [
+                (
+                    os.path.abspath(source_path),
+                    os.path.abspath(self.source_path),
+                    "source path",
+                ),
+                (source_size, self.source_size, "source size"),
+                (source_sha256, self.source_sha256, "source hash"),
+            ]
+        checks.append(
+            (target_fingerprint, self.target_fingerprint, "target identity")
+        )
         if check_target_size:
             checks.append((target_size, self.target_size, "target size"))
         checks.append((options, self.options, "write options"))
         for actual, expected, label in checks:
             if actual != expected:
                 raise ValueError(f"cannot resume: {label} changed")
-        if not 0 <= self.checkpoint_bytes <= self.source_size:
+        limit = (
+            self.payload_size
+            if self.payload_size is not None
+            else self.source_size
+        )
+        if not 0 <= self.checkpoint_bytes <= limit:
             raise ValueError("cannot resume: checkpoint is outside the source image")
 
 

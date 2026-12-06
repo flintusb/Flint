@@ -278,3 +278,110 @@ def test_prune_manifests_deletes_saved_manifest(tmp_path):
     assert removed == 1
     assert not path.exists()
     assert not list(directory.glob("*.tmp"))
+
+
+# --- A-05: compressed payloads keep the archive as the stable identity ------
+
+
+def _compressed_manifest(tmp_path, payload: bytes = b"payload" * 32):
+    archive = tmp_path / "image.img.gz"
+    payload_path = tmp_path / "extract" / "image.img"
+    payload_path.parent.mkdir()
+    payload_path.write_bytes(payload)
+    archive.write_bytes(b"archive-bytes")
+    return JobManifest(
+        source_path=str(payload_path),
+        source_size=len(payload),
+        source_sha256="p" * 64,
+        payload_size=len(payload),
+        origin_path=str(archive),
+        origin_size=archive.stat().st_size,
+        origin_sha256="a" * 64,
+        target_fingerprint="serial:USB-1",
+        target_size=64_000,
+        options={"chunk_size": 4096},
+    )
+
+
+def test_manifest_resume_uses_origin_identity_for_a_payload(tmp_path):
+    manifest = _compressed_manifest(tmp_path)
+    other_payload = tmp_path / "second-extract" / "image.img"
+    other_payload.parent.mkdir()
+    other_payload.write_bytes(b"payload" * 32)
+
+    manifest.validate_resume(
+        source_path=str(other_payload),
+        source_size=manifest.payload_size or 0,
+        source_sha256="different-extraction",
+        target_fingerprint=manifest.target_fingerprint,
+        target_size=manifest.target_size,
+        options=manifest.options,
+        origin_path=manifest.origin_path or "",
+        origin_size=manifest.origin_size,
+        origin_sha256=manifest.origin_sha256,
+    )
+
+
+def test_manifest_resume_rejects_changed_origin_archive(tmp_path):
+    manifest = _compressed_manifest(tmp_path)
+
+    with pytest.raises(ValueError, match="source path changed"):
+        manifest.validate_resume(
+            source_path=manifest.source_path,
+            source_size=manifest.payload_size or 0,
+            source_sha256=manifest.source_sha256,
+            target_fingerprint=manifest.target_fingerprint,
+            target_size=manifest.target_size,
+            options=manifest.options,
+            origin_path=str(tmp_path / "other.img.gz"),
+            origin_size=manifest.origin_size,
+            origin_sha256=manifest.origin_sha256,
+        )
+
+    with pytest.raises(ValueError, match="source hash changed"):
+        manifest.validate_resume(
+            source_path=manifest.source_path,
+            source_size=manifest.payload_size or 0,
+            source_sha256=manifest.source_sha256,
+            target_fingerprint=manifest.target_fingerprint,
+            target_size=manifest.target_size,
+            options=manifest.options,
+            origin_path=manifest.origin_path,
+            origin_size=manifest.origin_size,
+            origin_sha256="b" * 64,
+        )
+
+
+def test_manifest_resume_checks_recorded_payload_size(tmp_path):
+    manifest = _compressed_manifest(tmp_path)
+
+    with pytest.raises(ValueError, match="source size changed"):
+        manifest.validate_resume(
+            source_path=manifest.source_path,
+            source_size=(manifest.payload_size or 0) + 1,
+            source_sha256=manifest.source_sha256,
+            target_fingerprint=manifest.target_fingerprint,
+            target_size=manifest.target_size,
+            options=manifest.options,
+            origin_path=manifest.origin_path or "",
+            origin_size=manifest.origin_size,
+            origin_sha256=manifest.origin_sha256,
+        )
+
+
+def test_old_manifest_without_origin_keeps_source_identity(tmp_path):
+    """A pre-A-05 manifest still validates the one path it recorded."""
+    _source, manifest = _manifest(tmp_path)
+    valid = {
+        "source_path": manifest.source_path,
+        "source_size": manifest.source_size,
+        "source_sha256": manifest.source_sha256,
+        "target_fingerprint": manifest.target_fingerprint,
+        "target_size": manifest.target_size,
+        "options": manifest.options,
+    }
+
+    manifest.validate_resume(**valid)
+
+    with pytest.raises(ValueError, match="source hash changed"):
+        manifest.validate_resume(**{**valid, "source_sha256": "0" * 64})

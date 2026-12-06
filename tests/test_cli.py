@@ -4,11 +4,15 @@
 
 import json
 import os
-import subprocess
 
 import pytest
 
 from core import cli
+
+# The autouse ``_no_elevation`` fixture replaces ``ensure_elevated`` for every
+# test.  The two A-02 tests below exercise the real implementation, so they
+# put this reference back (their monkeypatch restores the stub afterwards).
+_REAL_ENSURE_ELEVATED = cli.ensure_elevated
 
 
 def _fake_drives(_detector: object | None = None):
@@ -1683,7 +1687,8 @@ def test_flash_oversize_image_is_usage(tmp_path, monkeypatch, capsys):
 
     assert rc == cli.EXIT_USAGE
     out = capsys.readouterr().out
-    assert "larger than the target drive" in out
+    # A-04: the message names the target and both sizes.
+    assert "larger than target ABC1234" in out
 
 
 def test_flash_drive_not_found_listing_stays_on_stderr(
@@ -1926,6 +1931,9 @@ def test_flash_ignores_missing_image_size_bytes_when_absent(tmp_path, monkeypatc
             "drive": "E",
             "confirm": "ABC1234",
             "write-mode": "filecopy",
+            # Not a real ISO: skip A-07's fail-closed FAT32 inspection,
+            # which has its own tests below.
+            "filesystem": "ntfs",
         }
     )
 
@@ -2183,6 +2191,9 @@ def test_queue_forwards_write_mode_and_bypass(tmp_path, monkeypatch, capsys):
         return True, ""
 
     monkeypatch.setattr(cli, "_run_worker", _capture)
+    # The fixture image is not an ISO; A-07's fail-closed FAT32 check is
+    # covered separately. This test is only about option forwarding.
+    monkeypatch.setattr(cli, "_fat32_preflight", lambda *a, **k: None)
 
     rc = cli._cmd_queue(
         {
@@ -2232,6 +2243,9 @@ def test_deploy_forwards_write_mode_to_worker(tmp_path, monkeypatch, capsys):
     seen: list[str] = []
 
     monkeypatch.setattr(cli, "_run_worker", lambda worker: seen.append(worker.write_mode) or (True, ""))
+    # Not a real ISO: A-07's fail-closed FAT32 inspection is covered by its
+    # own tests. This test is only about write-mode forwarding.
+    monkeypatch.setattr(cli, "_fat32_preflight", lambda *a, **k: None)
 
     rc = cli._cmd_deploy(
         {
@@ -2320,20 +2334,150 @@ def test_elevation_rebuilds_from_passed_argv(monkeypatch, capsys):
     assert recorded[0][-2:] == ["wipe", "--yes"]
 
 
-def test_ensure_elevated_uses_timeout(monkeypatch):
-    """The UAC relaunch must fail closed instead of hanging forever."""
+def test_elevated_relay_has_no_operation_timeout(monkeypatch):
+    """A-02: only the UAC prompt is bounded, never the destructive write."""
     seen: dict[str, object] = {}
+    sentinel = object()
 
-    def fake_run(args, **kwargs):
+    def fake_popen(args, **kwargs):
         seen["args"] = args
         seen["kwargs"] = kwargs
-        return subprocess.CompletedProcess(args, 0, "", "")
+        return sentinel
 
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
-    result = cli._run_elevated_relaunch("echo ok", "out.txt", "err.txt")
+    monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
+    result = cli._run_elevated_relaunch("echo ok")
 
-    assert result.returncode == 0
-    assert seen["kwargs"].get("timeout") == cli._ELEVATION_TIMEOUT_SECONDS
+    assert result is sentinel
+    assert "timeout" not in seen["kwargs"]
+    assert seen["kwargs"]["stdout"] == cli.subprocess.DEVNULL
+
+
+class _FakeElevationProc:
+    def __init__(self) -> None:
+        self.returncode: int | None = None
+        self.polls = 0
+        self.terminated = False
+
+    def poll(self) -> int | None:
+        self.polls += 1
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.returncode = 1
+
+    def kill(self) -> None:
+        self.terminated = True
+        self.returncode = 1
+
+
+def test_ensure_elevated_waits_for_a_long_operation(monkeypatch):
+    """The child may report started and then run far past 60 seconds."""
+    proc = _FakeElevationProc()
+    monkeypatch.setattr(cli, "ensure_elevated", _REAL_ENSURE_ELEVATED)
+    monkeypatch.setattr(
+        cli.ctypes.windll.shell32, "IsUserAnAdmin", lambda: False
+    )
+    monkeypatch.setattr(cli, "_run_elevated_relaunch", lambda ps: proc)
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    statuses = iter(
+        [
+            (False, None, None),
+            (True, 4321, None),
+            (True, 4321, 0),
+        ]
+    )
+    monkeypatch.setattr(
+        cli, "_read_elevation_status", lambda path: next(statuses)
+    )
+
+    assert cli.ensure_elevated(["flint", "flash"]) == cli.EXIT_OK
+    assert not proc.terminated
+
+
+def test_ensure_elevated_prompt_timeout_reports_no_admin(monkeypatch):
+    """An unanswered UAC prompt must stop the relay, not a running write."""
+    proc = _FakeElevationProc()
+    monkeypatch.setattr(cli, "ensure_elevated", _REAL_ENSURE_ELEVATED)
+    monkeypatch.setattr(
+        cli.ctypes.windll.shell32, "IsUserAnAdmin", lambda: False
+    )
+    monkeypatch.setattr(cli, "_run_elevated_relaunch", lambda ps: proc)
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(cli, "_ELEVATION_PROMPT_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr(
+        cli, "_read_elevation_status", lambda path: (False, None, None)
+    )
+
+    assert cli.ensure_elevated(["flint", "flash"]) == cli.EXIT_NO_ADMIN
+    assert proc.terminated
+
+
+def test_ensure_elevated_waits_for_a_child_started_at_the_timeout(
+    monkeypatch,
+):
+    """A-02: the timeout race must still wait for the reported child."""
+    proc = _FakeElevationProc()
+    monkeypatch.setattr(cli, "ensure_elevated", _REAL_ENSURE_ELEVATED)
+    monkeypatch.setattr(
+        cli.ctypes.windll.shell32, "IsUserAnAdmin", lambda: False
+    )
+    monkeypatch.setattr(cli, "_run_elevated_relaunch", lambda ps: proc)
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(cli, "_ELEVATION_PROMPT_TIMEOUT_SECONDS", 0.0)
+    statuses = iter(
+        [
+            (False, None, None),
+            (True, 4321, None),  # child reported in after terminate()
+        ]
+    )
+    monkeypatch.setattr(
+        cli, "_read_elevation_status", lambda path: next(statuses)
+    )
+    waited: list[int | None] = []
+
+    def _wait(worker, path, child_pid):
+        waited.append(child_pid)
+        return 0, 0
+
+    monkeypatch.setattr(cli, "_wait_for_elevated_child", _wait)
+
+    assert cli.ensure_elevated(["flint", "flash"]) == cli.EXIT_OK
+    assert proc.terminated
+    assert waited == [4321]
+
+
+def test_elevation_status_protocol_round_trip(tmp_path, monkeypatch):
+    """The elevated child advertises its PID and final exit code."""
+    status = tmp_path / "status.txt"
+    monkeypatch.setenv(cli._ELEVATION_STATUS_ENV, str(status))
+
+    claimed = cli._elevation_status_begin()
+    assert claimed == str(status)
+    assert cli._ELEVATION_STATUS_ENV not in os.environ
+    cli._elevation_status_end(claimed, cli.EXIT_USAGE)
+
+    started, pid, rc = cli._read_elevation_status(str(status))
+    assert started
+    assert pid == os.getpid()
+    assert rc == cli.EXIT_USAGE
+
+
+def test_main_reports_status_to_the_waiting_parent(tmp_path, monkeypatch):
+    status = tmp_path / "status.txt"
+    monkeypatch.setenv(cli._ELEVATION_STATUS_ENV, str(status))
+
+    assert cli.main(["--version"]) == cli.EXIT_OK
+
+    started, pid, rc = cli._read_elevation_status(str(status))
+    assert started
+    assert pid == os.getpid()
+    assert rc == cli.EXIT_OK
 
 
 def test_flash_resume_documents_job_manifest(capsys):
@@ -2554,3 +2698,435 @@ def test_copy_to_clipboard_caps_a_wedged_child(monkeypatch):
     cli._copy_to_clipboard("report text")
 
     assert seen["timeout"] == 15
+
+
+# --- v2.1.3 audit regressions (A-03/A-04/A-05/A-07/A-11/A-12) ---------------
+
+
+def test_resolve_drive_matches_physical_path_case_insensitively():
+    """A-12: a device path copied from a log in any case still resolves."""
+    drives = _fake_drives()
+    assert (
+        cli._resolve_drive(r"\\.\physicaldrive3", drives) is drives[0]
+    )
+
+
+def test_is_system_disk_compares_paths_case_insensitively():
+    """A-12: the system-disk refusal is not defeated by path casing."""
+    drive = _fake_drives()[0]
+    assert cli._is_system_disk(drive, {r"\\.\physicaldrive3"}) is True
+
+
+def test_queue_refuses_system_disk(tmp_path, monkeypatch, capsys):
+    """A-03: --yes must not bypass the OS-disk refusal in queue mode."""
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    queue_file = tmp_path / "queue.txt"
+    queue_file.write_text(f"{image}\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    from core import drives
+
+    monkeypatch.setattr(
+        drives,
+        "DriveDetector",
+        lambda: _FakeDetector({r"\\.\PHYSICALDRIVE3"}),
+    )
+    ran: list[object] = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: ran.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_queue(
+        {
+            "file": str(queue_file),
+            "drive": "E",
+            "confirm": "ABC1234",
+            "yes": True,
+        }
+    )
+
+    assert rc == cli.EXIT_USAGE
+    assert "system disk" in capsys.readouterr().out
+    assert ran == []
+
+
+def test_flash_all_filters_the_system_disk(tmp_path, monkeypatch, capsys):
+    """A-03: a misclassified OS disk is filtered out of every fleet tick."""
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    from core import drives
+
+    monkeypatch.setattr(
+        drives,
+        "DriveDetector",
+        lambda: _FakeDetector({r"\\.\PHYSICALDRIVE3"}),
+    )
+    ran: list[object] = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: ran.append(worker) or (True, "")
+    )
+    # One tick only: the loop ends before the second iteration.
+    clock = {"calls": 0}
+
+    def _monotonic() -> float:
+        clock["calls"] += 1
+        return 0.0 if clock["calls"] < 6 else 100.0
+
+    monkeypatch.setattr(cli.time, "monotonic", _monotonic)
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+
+    rc = cli._cmd_flash_all(
+        {
+            "images": [str(image)],
+            "confirm": "ARM",
+            "timeout": "5",
+        }
+    )
+
+    assert rc == cli.EXIT_OK
+    assert "fleet complete: 0 drive(s) flashed" in capsys.readouterr().out
+    assert ran == []
+
+
+def test_flash_all_fails_closed_when_system_disk_is_unknown(
+    tmp_path, monkeypatch, capsys
+):
+    """A-03: unidentified system disk means refuse, never flash on a guess."""
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    from core import drives
+
+    monkeypatch.setattr(
+        drives, "DriveDetector", lambda: _FakeDetector(None)  # type: ignore[arg-type]
+    )
+    ran: list[object] = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: ran.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_flash_all(
+        {
+            "images": [str(image)],
+            "confirm": "ARM",
+            "timeout": "5",
+        }
+    )
+
+    assert rc == cli.EXIT_FAIL
+    assert "system disk could not be identified" in capsys.readouterr().out
+    assert ran == []
+
+
+def test_queue_refuses_payload_larger_than_drive(
+    tmp_path, monkeypatch, capsys
+):
+    """A-04: queue checks the extracted payload against exact capacity."""
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    queue_file = tmp_path / "queue.txt"
+    queue_file.write_text(f"{image}\n", encoding="utf-8")
+    tiny = dict(_fake_drives()[0], size_bytes=2)
+    monkeypatch.setattr(cli, "_detect_drives", lambda *_: [tiny])
+    ran: list[object] = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: ran.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_queue(
+        {
+            "file": str(queue_file),
+            "drive": "E",
+            "confirm": "ABC1234",
+        }
+    )
+
+    assert rc == cli.EXIT_USAGE
+    assert "larger than target ABC1234" in capsys.readouterr().out
+    assert ran == []
+
+
+def test_queue_refuses_compressed_payload_larger_than_drive(
+    tmp_path, monkeypatch, capsys
+):
+    """A-04: a small archive must not hide an oversized payload."""
+    import gzip
+
+    archive = tmp_path / "big.img.gz"
+    archive.write_bytes(gzip.compress(b"\x00" * 4096))
+    queue_file = tmp_path / "queue.txt"
+    queue_file.write_text(f"{archive}\n", encoding="utf-8")
+    tiny = dict(_fake_drives()[0], size_bytes=1024)
+    monkeypatch.setattr(cli, "_detect_drives", lambda *_: [tiny])
+    ran: list[object] = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: ran.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_queue(
+        {
+            "file": str(queue_file),
+            "drive": "E",
+            "confirm": "ABC1234",
+        }
+    )
+
+    assert rc == cli.EXIT_USAGE
+    assert "larger than target ABC1234" in capsys.readouterr().out
+    assert ran == []
+
+
+def test_deploy_refuses_payload_larger_than_drive(
+    tmp_path, monkeypatch, capsys
+):
+    """A-04: manifest creation happens only after a payload fit check."""
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    tiny = dict(_fake_drives()[0], size_bytes=2)
+    monkeypatch.setattr(cli, "_detect_drives", lambda *_: [tiny])
+    monkeypatch.setattr("core.paths.APP_DIR", tmp_path / "app")
+    from core import drives
+
+    monkeypatch.setattr(
+        drives, "DriveDetector", lambda: _FakeDetector(set())
+    )
+
+    rc = cli._cmd_deploy(
+        {
+            "images": [str(image)],
+            "drives": ["E"],
+            "confirm": "ARM",
+        }
+    )
+
+    assert rc == cli.EXIT_USAGE
+    assert "larger than target ABC1234" in capsys.readouterr().out
+    assert not list((tmp_path / "app" / "jobs").glob("*.json"))
+
+
+def test_flash_resume_compressed_manifest_tracks_the_archive(
+    tmp_path, monkeypatch
+):
+    """A-05: a compressed resume validates the stable archive, not the
+    disposable extracted payload."""
+    import gzip
+    import hashlib
+
+    archive = tmp_path / "os.img.gz"
+    archive.write_bytes(gzip.compress(b"payload" * 512))
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    seen: dict[str, object] = {}
+
+    def _capture(worker):
+        seen["origin_path"] = worker.origin_path
+        seen["origin_size"] = worker.origin_size
+        seen["origin_sha256"] = worker.origin_sha256
+        seen["manifest_path"] = worker.manifest_path
+        seen["payload_path"] = worker.iso_path
+        return True, ""
+
+    monkeypatch.setattr(cli, "_run_worker", _capture)
+
+    rc = cli._cmd_flash(
+        {
+            "image": str(archive),
+            "drive": "E",
+            "confirm": "ABC1234",
+            "resume": True,
+        }
+    )
+
+    assert rc == cli.EXIT_OK
+    assert seen["origin_path"] == str(archive)
+    assert seen["origin_size"] == archive.stat().st_size
+    assert seen["origin_sha256"] == hashlib.sha256(
+        archive.read_bytes()
+    ).hexdigest()
+    assert seen["manifest_path"] == str(archive) + ".flint_job.json"
+    assert seen["payload_path"] != str(archive)
+
+
+def test_deploy_run_backfills_origin_from_old_manifest(
+    tmp_path, monkeypatch, capsys
+):
+    """A-05: an old manifest with only archive identity still resumes."""
+    import gzip
+    import hashlib
+
+    from core.jobs import JobManifest, save_manifest, source_sha256
+
+    archive = tmp_path / "os.img.gz"
+    archive.write_bytes(gzip.compress(b"payload" * 512))
+    app = tmp_path / "app"
+    jobs_dir = app / "jobs"
+    jobs_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        source_path=str(archive),
+        source_size=archive.stat().st_size,
+        source_sha256=source_sha256(archive),
+        target_fingerprint="ABC1234",
+        target_size=16_000_000_000,
+        options={
+            "chunk_size": 8 * 1024 * 1024,
+            "verify_after_write": False,
+            "verify_sha256": True,
+            "bad_block_scan": False,
+        },
+        state="resumable",
+    )
+    path = jobs_dir / f"{manifest.job_id}.json"
+    save_manifest(path, manifest)
+    monkeypatch.setattr("core.paths.APP_DIR", app)
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    from core import drives
+
+    monkeypatch.setattr(
+        drives, "DriveDetector", lambda: _FakeDetector(set())
+    )
+    monkeypatch.setattr(cli, "_fat32_preflight", lambda *a, **k: None)
+    seen: dict[str, object] = {}
+
+    def _capture(worker):
+        seen["origin_path"] = worker.origin_path
+        seen["origin_size"] = worker.origin_size
+        seen["origin_sha256"] = worker.origin_sha256
+        return True, ""
+
+    monkeypatch.setattr(cli, "_run_worker", _capture)
+
+    rc = cli._cmd_deploy({"run": True, "job": manifest.job_id})
+
+    assert rc == cli.EXIT_OK
+    assert seen["origin_path"] == str(archive)
+    assert seen["origin_size"] == archive.stat().st_size
+    assert seen["origin_sha256"] == hashlib.sha256(
+        archive.read_bytes()
+    ).hexdigest()
+    assert "job is already" not in capsys.readouterr().out
+
+
+def test_deploy_run_refuses_old_manifest_payload_too_large(
+    tmp_path, monkeypatch, capsys
+):
+    """A-05: an old compressed manifest is checked by payload size."""
+    import gzip
+
+    from core.jobs import JobManifest, save_manifest, source_sha256
+
+    archive = tmp_path / "os.img.gz"
+    archive.write_bytes(gzip.compress(b"\x00" * 4096))
+    app = tmp_path / "app"
+    jobs_dir = app / "jobs"
+    jobs_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        source_path=str(archive),
+        source_size=archive.stat().st_size,
+        source_sha256=source_sha256(archive),
+        target_fingerprint="ABC1234",
+        target_size=1024,
+        options={"chunk_size": 8 * 1024 * 1024},
+        state="resumable",
+    )
+    save_manifest(jobs_dir / f"{manifest.job_id}.json", manifest)
+    monkeypatch.setattr("core.paths.APP_DIR", app)
+    tiny = dict(_fake_drives()[0], size_bytes=1024)
+    monkeypatch.setattr(cli, "_detect_drives", lambda *_: [tiny])
+    from core import drives
+
+    monkeypatch.setattr(
+        drives, "DriveDetector", lambda: _FakeDetector(set())
+    )
+    ran: list[object] = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: ran.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_deploy({"run": True, "job": manifest.job_id})
+
+    assert rc == cli.EXIT_USAGE
+    assert "larger than target ABC1234" in capsys.readouterr().out
+    assert ran == []
+
+
+def test_fat32_preflight_fails_closed_for_uninspectable_image(tmp_path):
+    """A-07: a pure-UDF/unknown image cannot be proven safe for FAT32."""
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+
+    problem = cli._fat32_preflight(str(image), "fat32", "filecopy")
+
+    assert problem is not None
+    assert "cannot be proven safe" in problem
+
+
+def test_fat32_preflight_skips_non_fat32_and_raw_writes(tmp_path):
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+
+    assert cli._fat32_preflight(str(image), "ntfs", "filecopy") is None
+    assert cli._fat32_preflight(str(image), "exfat", "filecopy") is None
+    assert cli._fat32_preflight(str(image), "fat32", "dd") is None
+
+
+def test_fat32_preflight_rejects_a_file_over_4gib(tmp_path, monkeypatch):
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    monkeypatch.setattr(
+        "core.iso.largest_iso_file_size", lambda path: 0x1_0000_0000
+    )
+
+    problem = cli._fat32_preflight(str(image), "fat32", "filecopy")
+
+    assert problem is not None
+    assert "over 4 GiB" in problem
+
+
+def test_flash_fat32_uninspectable_image_fails_closed(
+    tmp_path, monkeypatch, capsys
+):
+    """A-07: no partition/format work happens when FAT32 safety is unknown."""
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    ran: list[object] = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: ran.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_flash(
+        {
+            "image": str(image),
+            "drive": "E",
+            "confirm": "ABC1234",
+            "write-mode": "filecopy",
+        }
+    )
+
+    assert rc == cli.EXIT_USAGE
+    assert "cannot be proven safe" in capsys.readouterr().out
+    assert ran == []
+
+
+def test_wipe_invalid_method_does_not_prompt(tmp_path, monkeypatch, capsys):
+    """A-11: an impossible --method is rejected before the typed confirm."""
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    from core import drives
+
+    monkeypatch.setattr(
+        drives, "DriveDetector", lambda: _FakeDetector(set())
+    )
+    prompts: list[object] = []
+    monkeypatch.setattr(
+        cli,
+        "_confirm_drive",
+        lambda *a, **k: prompts.append(1) or "should not prompt",
+    )
+
+    rc = cli._cmd_wipe(
+        {"drive": "E", "confirm": "ABC1234", "method": "bogus"}
+    )
+
+    assert rc == cli.EXIT_USAGE
+    assert prompts == []
+    assert "--method must be one of" in capsys.readouterr().out

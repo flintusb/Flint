@@ -154,6 +154,9 @@ class UsbWriter(QThread):
         bypass_tpm: bool = False,
         target_fingerprint: str | None = None,
         manifest_path: str | None = None,
+        origin_path: str | None = None,
+        origin_size: int | None = None,
+        origin_sha256: str | None = None,
         cancel_event: Event | None = None,
     ) -> None:
         super().__init__()
@@ -180,6 +183,12 @@ class UsbWriter(QThread):
         self.bypass_tpm = bypass_tpm
         self.target_fingerprint = target_fingerprint or drive_path
         self.manifest_path = manifest_path or (self.iso_path + ".flint_job.json")
+        # A-05: for a compressed source, ``iso_path`` is the extracted
+        # payload in a disposable temp directory.  Resume identity must be
+        # keyed to the stable archive instead.
+        self.origin_path = origin_path
+        self.origin_size = origin_size
+        self.origin_sha256 = origin_sha256
         self.cancel_event = cancel_event
         self._canceled = False
         self._finished = False
@@ -500,6 +509,14 @@ class UsbWriter(QThread):
                     }
                     if os.path.isfile(self.manifest_path):
                         manifest = jobs.load_manifest(self.manifest_path)
+                        if self.origin_sha256 is not None:
+                            # The extracted length is authoritative even
+                            # when the archive's metadata only estimated it.
+                            manifest.payload_size = total
+                            if manifest.origin_sha256 is None:
+                                manifest.origin_path = self.origin_path
+                                manifest.origin_size = self.origin_size
+                                manifest.origin_sha256 = self.origin_sha256
                         if (
                             manifest.checkpoint_bytes == 0
                             and manifest.target_size != target_capacity
@@ -523,6 +540,9 @@ class UsbWriter(QThread):
                             target_fingerprint=self.target_fingerprint,
                             target_size=target_capacity,
                             options=options,
+                            origin_path=self.origin_path,
+                            origin_size=self.origin_size,
+                            origin_sha256=self.origin_sha256,
                         )
                     else:
                         manifest = jobs.JobManifest(
@@ -533,6 +553,10 @@ class UsbWriter(QThread):
                             target_size=target_capacity,
                             options=options,
                             state="writing",
+                            payload_size=total,
+                            origin_path=self.origin_path,
+                            origin_size=self.origin_size,
+                            origin_sha256=self.origin_sha256,
                         )
                         jobs.save_manifest(self.manifest_path, manifest)
                     saved = manifest.checkpoint_bytes

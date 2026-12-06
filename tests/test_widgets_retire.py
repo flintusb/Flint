@@ -314,3 +314,53 @@ def test_load_iso_with_an_empty_path_stays_a_noop(qapp):
     assert zone._drop_error.isHidden()
     assert not zone._drop_timer.isActive()
 
+
+# --- A-09 / A-10: worker cleanup and vanished-image progress ---------------
+
+
+def test_decompress_worker_removes_its_own_tmp_dir_on_failure(tmp_path):
+    """A-09: a failed extraction owns nothing the caller can use."""
+    from ui.widgets import DecompressWorker
+
+    tmp_dir = _tmp_dir(tmp_path)
+    archive = tmp_path / "broken.iso.zip"
+    archive.write_bytes(b"this is not a zip file")
+    worker = DecompressWorker(str(archive), str(tmp_dir), ".zip")
+
+    worker.run()
+
+    assert worker.last_error
+    assert not tmp_dir.exists()
+
+
+def test_decompress_worker_keeps_a_caller_owned_dir_on_failure(tmp_path):
+    """A-09: only ``flint-decompress-*`` directories may be removed."""
+    from ui.widgets import DecompressWorker
+
+    tmp_dir = tmp_path / "caller-owned"
+    tmp_dir.mkdir()
+    archive = tmp_path / "broken.iso.zip"
+    archive.write_bytes(b"this is not a zip file")
+    worker = DecompressWorker(str(archive), str(tmp_dir), ".zip")
+
+    worker.run()
+
+    assert worker.last_error
+    assert tmp_dir.exists()
+
+
+def test_hash_progress_tolerates_a_vanished_image(qapp, tmp_path):
+    """A-10: deleting the image mid-hash must not raise from the UI slot."""
+    zone = _zone()
+    image = tmp_path / "vanishing.iso"
+    image.write_bytes(b"x")
+    zone._decompressed_path = str(image)
+    image.unlink()
+
+    zone._on_hash_progress(42)
+    assert "Reading image" in zone._iso_meta.text()
+    assert "42%" in zone._iso_meta.text()
+
+    zone._on_hash_eta(30)
+    assert "remaining" in zone._iso_meta.text()
+

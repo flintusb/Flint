@@ -63,6 +63,9 @@ jobs:
       - name: Build exe with PyInstaller
         run: |
           python -m PyInstaller --clean --noconfirm flint.spec
+      - name: Verify native writer is packaged
+        run: |
+          python tools/verify_frozen_native.py build/flint/Analysis-00.toc build/flint/PKG-00.toc
       - uses: actions/upload-artifact@v4
         with:
           name: flint-exe

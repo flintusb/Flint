@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import glob
 import os
 
 block_cipher = None
@@ -14,10 +15,17 @@ hidden = [
     "pywintypes",
     "psutil",
 ]
-# Include the native writer only if it was compiled.
-if os.path.exists(os.path.join("core", "_native_writer.pyd")) or os.path.exists(
-    os.path.join("core", "_native_writer.so")
-):
+# Include the native writer only if it was compiled.  setuptools emits an
+# ABI-tagged filename (for example _native_writer.cp311-win_amd64.pyd), so a
+# fixed "_native_writer.pyd" check would silently miss every real build.  The
+# module is imported dynamically in core/writer.py, which means PyInstaller
+# cannot discover it through static analysis; adding it to hiddenimports makes
+# modulegraph resolve the actual tagged file and copy it into the bundle.
+_native_writer = sorted(
+    glob.glob(os.path.join("core", "_native_writer*.pyd"))
+    + glob.glob(os.path.join("core", "_native_writer*.so"))
+)
+if _native_writer:
     hidden.append("core._native_writer")
 
 a = Analysis(
@@ -32,6 +40,22 @@ a = Analysis(
     excludes=["tkinter"],
     noarchive=False,
 )
+
+# Fail the build if a compiled extension exists but PyInstaller did not pull it
+# into the bundle.  This turns a silent "native writer not available" at
+# runtime into an actionable build failure.
+if _native_writer:
+    _bundled_native = [
+        entry
+        for entry in a.binaries
+        if "native_writer" in str(entry[0]).lower()
+        or "native_writer" in str(entry[1]).lower()
+    ]
+    if not _bundled_native:
+        raise SystemExit(
+            "native writer was built but is missing from the PyInstaller "
+            "analysis; check the hidden import in flint.spec"
+        )
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

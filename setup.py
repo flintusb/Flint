@@ -6,6 +6,11 @@ Compile in place (from the repository root) with::
 
 The extension is optional: when it cannot be built, Flint falls back to
 pure-Python buffered writes (see ``core/writer.write_stream``).
+
+Setuptools intentionally writes an ABI-tagged filename such as
+``core/_native_writer.cp311-win_amd64.pyd``.  ``flint.spec`` globs
+``core/_native_writer*.pyd``/``.so`` rather than looking for a fixed
+``_native_writer.pyd`` so every Python/architecture build is packaged.
 """
 
 import re
@@ -41,6 +46,10 @@ class optional_build_ext(build_ext):
                 file=sys.stderr,
             )
             print("WARNING: Falling back to pure-Python write path.", file=sys.stderr)
+        else:
+            built = Path(self.get_ext_fullpath(ext.name))
+            if built.is_file():
+                print(f"Built native writer extension: {built}")
 
 
 setup(

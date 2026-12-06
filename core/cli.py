@@ -691,22 +691,155 @@ def _command_help(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-_ELEVATION_TIMEOUT_SECONDS = 60.0
+#: Budget for the UAC prompt only.  The operation itself deliberately has
+#: **no** wall-clock timeout: killing the relay after 60 s used to leave the
+#: elevated child writing to the drive while the parent reported failure.
+_ELEVATION_PROMPT_TIMEOUT_SECONDS = 60.0
+_ELEVATION_POLL_SECONDS = 0.1
+#: The elevated child writes "started <pid>" / "exited <rc>" here so the
+#: parent can distinguish an unanswered UAC prompt from a long-running write.
+_ELEVATION_STATUS_ENV = "FLINT_ELEVATION_STATUS"
 
 
-def _run_elevated_relaunch(
-    ps: str,
-    out_file: str,
-    err_file: str,
-) -> subprocess.CompletedProcess[str]:
-    """Launch the PowerShell UAC relay with a hard timeout."""
-    return subprocess.run(
+def _ps_quote(value: str) -> str:
+    """Quote *value* as a PowerShell single-quoted string literal."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _run_elevated_relaunch(ps: str) -> subprocess.Popen[str]:
+    """Start the PowerShell UAC relay without a whole-operation timeout."""
+    return subprocess.Popen(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-        capture_output=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         text=True,
-        check=False,
-        timeout=_ELEVATION_TIMEOUT_SECONDS,
     )
+
+
+def _elevation_status_begin() -> str | None:
+    """Publish this process's PID to the parent relay, when asked to.
+
+    The parent sets ``FLINT_ELEVATION_STATUS`` before starting the elevated
+    child.  Consuming (popping) it here also keeps grandchildren from
+    overwriting the file.
+    """
+    path = os.environ.pop(_ELEVATION_STATUS_ENV, None)
+    if not path:
+        return None
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(f"started {os.getpid()}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        logger.warning("could not write elevation status to %s", path)
+        return None
+    return path
+
+
+def _elevation_status_end(path: str | None, rc: int) -> None:
+    """Record the child's exit code for the waiting parent."""
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"exited {rc}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        logger.warning("could not append elevation status to %s", path)
+
+
+def _read_elevation_status(path: str) -> tuple[bool, int | None, int | None]:
+    """Return ``(started, child_pid, child_rc)`` from the status file."""
+    started = False
+    child_pid: int | None = None
+    child_rc: int | None = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                key, _, value = line.strip().partition(" ")
+                if key == "started":
+                    try:
+                        child_pid = int(value)
+                    except ValueError:
+                        continue
+                    started = True
+                elif key == "exited":
+                    try:
+                        child_rc = int(value)
+                    except ValueError:
+                        continue
+    except OSError:
+        pass
+    return started, child_pid, child_rc
+
+
+def _stop_elevation_relay(proc: subprocess.Popen[str]) -> None:
+    """End a relay whose UAC prompt was never answered."""
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _elevated_child_running(pid: int) -> bool:
+    """True while *pid* is still alive (Windows only; used after relay loss)."""
+    if os.name != "nt":
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return False
+        try:
+            # WAIT_TIMEOUT means the process object is not signalled yet.
+            return bool(kernel32.WaitForSingleObject(handle, 0) == 0x102)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _wait_for_elevated_child(
+    proc: subprocess.Popen[str],
+    status_path: str,
+    child_pid: int | None,
+) -> tuple[int | None, int | None]:
+    """Wait for the relay and, if it died first, the child it launched.
+
+    The relay normally lives for the whole operation (``Start-Process
+    -Wait``), so ``proc.wait()`` has no timeout.  If the relay was stopped
+    while the child was already starting, keep waiting on the child's PID
+    and its status file before returning: temp redirect files may only be
+    removed once nothing can still be writing.
+    """
+    relay_rc = proc.wait()
+    _started, pid, child_rc = _read_elevation_status(status_path)
+    child_pid = child_pid if child_pid is not None else pid
+    if child_rc is None and child_pid is not None:
+        while _elevated_child_running(child_pid):
+            _started, _pid, child_rc = _read_elevation_status(status_path)
+            if child_rc is not None:
+                break
+            time.sleep(_ELEVATION_POLL_SECONDS)
+        if child_rc is None:
+            _started, _pid, child_rc = _read_elevation_status(status_path)
+    return relay_rc, child_rc
 
 
 def ensure_elevated(argv: list[str]) -> int | None:
@@ -717,6 +850,10 @@ def ensure_elevated(argv: list[str]) -> int | None:
     3 usage) and its stdout/stderr are relayed verbatim, so scripts keep
     the documented contract and always receive a RESULT line. Only a
     declined or denied UAC prompt itself maps to EXIT_NO_ADMIN.
+
+    Only the UAC prompt is bounded (60 s).  Once the child reports that it
+    started, the parent waits for it however long the flash/wipe takes and
+    cleans up the redirect directory only after both processes have exited.
     """
     try:
         if ctypes.windll.shell32.IsUserAnAdmin():
@@ -727,62 +864,116 @@ def ensure_elevated(argv: list[str]) -> int | None:
     # When argv[0] is a real .exe (pip launcher or frozen binary), launch
     # it directly; otherwise wrap in python.exe (dev mode).
     if argv[0].lower().endswith(".exe") and os.path.isfile(argv[0]):
-        exe = argv[0].replace("'", "''")
+        exe = argv[0]
         args_list = argv[1:]
     else:
-        exe = sys.executable.replace("'", "''")
+        exe = sys.executable
         args_list = argv
     # Build PowerShell-compatible argument list: quote each arg individually
     # instead of using cmd-style list2cmdline (which uses double-quotes
     # incompatible with PowerShell -ArgumentList).
-    ps_args = " ".join(
-        "'" + a.replace("'", "''") + "'" for a in args_list
-    )
+    ps_args = " ".join(_ps_quote(arg) for arg in args_list)
     tmp = tempfile.mkdtemp(prefix="flint-elev-")
     out_file = os.path.join(tmp, "stdout.txt")
     err_file = os.path.join(tmp, "stderr.txt")
+    status_file = os.path.join(tmp, "status.txt")
+    stdout_text = ""
+    stderr_text = ""
     try:
         ps = (
             "$ErrorActionPreference = 'Stop'; "
             "try { "
-            f"$p = Start-Process -FilePath '{exe}' "
-            f"-ArgumentList '{ps_args.replace(chr(39), chr(39) * 2)}' "
+            f"$env:{_ELEVATION_STATUS_ENV} = {_ps_quote(status_file)}; "
+            f"$p = Start-Process -FilePath {_ps_quote(exe)} "
+            f"-ArgumentList {_ps_quote(ps_args)} "
             f"-Verb RunAs -Wait -PassThru "
-            f"-RedirectStandardOutput '{out_file}' "
-            f"-RedirectStandardError '{err_file}'; "
+            f"-RedirectStandardOutput {_ps_quote(out_file)} "
+            f"-RedirectStandardError {_ps_quote(err_file)}; "
             "exit $p.ExitCode "
             "} catch { exit 255 }"
         )
-        proc = _run_elevated_relaunch(ps, out_file, err_file)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        _eprint(f"could not relaunch elevated: {exc}")
-        return EXIT_NO_ADMIN
-    stdout_text = ""
-    stderr_text = ""
-    try:
-        with open(out_file, encoding="utf-8", errors="replace") as fh:
-            stdout_text = fh.read()
-    except OSError:
-        pass
-    try:
-        with open(err_file, encoding="utf-8", errors="replace") as fh:
-            stderr_text = fh.read()
-    except OSError:
-        pass
-    try:
+        try:
+            proc = _run_elevated_relaunch(ps)
+        except OSError as exc:
+            _eprint(f"could not relaunch elevated: {exc}")
+            return EXIT_NO_ADMIN
+
+        deadline = time.monotonic() + _ELEVATION_PROMPT_TIMEOUT_SECONDS
+        started = False
+        child_pid: int | None = None
+        relay_exited = False
+        while True:
+            started, child_pid, _child_rc = _read_elevation_status(
+                status_file
+            )
+            if started:
+                break
+            if proc.poll() is not None:
+                # The relay exited: UAC was declined, or the launch failed
+                # before a child could report in. Re-read once in case the
+                # child wrote its status just before the relay exited.
+                started, child_pid, _child_rc = _read_elevation_status(
+                    status_file
+                )
+                relay_exited = True
+                break
+            if time.monotonic() >= deadline:
+                # The prompt was never accepted: no child can be writing.
+                # Stop the relay, then re-check for the narrow race where
+                # the child started at the same instant.
+                _stop_elevation_relay(proc)
+                started, child_pid, _child_rc = _read_elevation_status(
+                    status_file
+                )
+                relay_exited = True
+                break
+            time.sleep(_ELEVATION_POLL_SECONDS)
+
+        if not started:
+            if relay_exited and proc.returncode not in (None, 255):
+                _eprint(
+                    f"elevation relaunch failed (exit {proc.returncode})"
+                )
+            else:
+                _eprint(
+                    "elevation prompt timed out or was not accepted "
+                    "(UAC denied)"
+                )
+            return EXIT_NO_ADMIN
+
+        # Wait for the child even when the relay already exited.  The
+        # prompt-timeout path stops the relay, but the child may have
+        # reported ``started`` at the same instant: returning now would
+        # delete the redirect directory while the write is still running.
+        relay_rc, child_rc = _wait_for_elevated_child(
+            proc, status_file, child_pid
+        )
+        # Prefer the child's own exit code; the relay mirrors it, but the
+        # status file survives a relay crash.
+        rc = child_rc if child_rc is not None else relay_rc
+    finally:
+        try:
+            with open(out_file, encoding="utf-8", errors="replace") as fh:
+                stdout_text = fh.read()
+        except OSError:
+            pass
+        try:
+            with open(err_file, encoding="utf-8", errors="replace") as fh:
+                stderr_text = fh.read()
+        except OSError:
+            pass
+        # Safe now: the child has exited (or never started).
         shutil.rmtree(tmp, ignore_errors=True)
-    except OSError:
-        pass
     if stdout_text:
         _print(stdout_text.rstrip("\r\n"))
     if stderr_text:
         _eprint(stderr_text.rstrip("\r\n"))
-    if proc.returncode == 255:
+    if rc == 255:
         _eprint("elevation denied (UAC prompt not accepted)")
         return EXIT_NO_ADMIN
-    if proc.returncode in (EXIT_OK, EXIT_FAIL, EXIT_CANCELLED, EXIT_USAGE):
-        return proc.returncode
-    _eprint(f"elevation relaunch failed (exit {proc.returncode})")
+    if rc in (EXIT_OK, EXIT_FAIL, EXIT_CANCELLED, EXIT_USAGE):
+        return int(rc)
+    _eprint(f"elevation relaunch failed (exit {rc})")
     return EXIT_NO_ADMIN
 
 
@@ -807,7 +998,10 @@ def _resolve_drive(
         return None
     lowered = spec.casefold()
     for drive in drives:
-        if spec == drive.get("physical_path"):
+        # A-12: device paths are case-insensitive on Windows, exactly like
+        # the serial and letter comparisons below.  A path copied from a
+        # log in a different case must still resolve.
+        if lowered == str(drive.get("physical_path") or "").casefold():
             return drive
         serial = (drive.get("serial") or "").casefold()
         if serial and serial == lowered:
@@ -820,12 +1014,19 @@ def _resolve_drive(
     return None
 
 
-def _is_system_disk(drive: dict[str, Any]) -> bool:
-    """Return True if *drive* hosts the running OS partition."""
-    from core.drives import DriveDetector
+def _is_system_disk(
+    drive: dict[str, Any], system_paths: set[str] | None = None
+) -> bool:
+    """Return True if *drive* hosts the running OS partition.
 
-    detector = DriveDetector()
-    system_paths = detector._system_disk_paths()
+    *system_paths* lets a bulk caller (the fleet loop) reuse one detector's
+    cached result instead of serialising a full identification per drive.
+    ``None`` still means "identification failed", which fails closed.
+    """
+    if system_paths is None:
+        from core.drives import DriveDetector
+
+        system_paths = DriveDetector()._system_disk_paths()
     if system_paths is None:
         # Identification failed upstream. This is a guard for DESTRUCTIVE
         # operations: unknown must fail closed (treat as system disk and
@@ -838,7 +1039,8 @@ def _is_system_disk(drive: dict[str, Any]) -> bool:
             drive.get("physical_path"),
         )
         return True
-    return drive.get("physical_path", "") in system_paths
+    lookup = {str(path).casefold() for path in system_paths}
+    return str(drive.get("physical_path") or "").casefold() in lookup
 
 
 def _drive_capacity(drive: dict[str, Any]) -> int:
@@ -850,6 +1052,63 @@ def _drive_capacity(drive: dict[str, Any]) -> int:
     if isinstance(size, (int, float)) and size > 0:
         return int(size)
     return int(drive.get("size_gb", 0) * 1_000_000_000)
+
+
+def _payload_capacity_problem(
+    payload: str, drive: dict[str, Any]
+) -> str | None:
+    """A-04: refuse a payload that cannot fit, using its extracted size."""
+    try:
+        size = os.path.getsize(payload)
+    except OSError as exc:
+        return f"could not read {os.path.basename(payload)}: {exc}"
+    capacity = _drive_capacity(drive)
+    if size > capacity:
+        return (
+            f"image is larger than target {_serial_of(drive)} "
+            f"({size:,} bytes vs {capacity:,} bytes)"
+        )
+    return None
+
+
+def _fat32_preflight(
+    image: str, filesystem: str, write_mode: str
+) -> str | None:
+    """A-07: fail before formatting when FAT32 cannot hold the payload.
+
+    Returns an error message, or ``None`` when the write may proceed.  A
+    pure-UDF image has no readable ISO9660 tree, so its largest file size
+    is unknown; in that case fail closed rather than partition the drive
+    and discover the >4 GiB file halfway through the copy.
+    """
+    if (filesystem or "").strip().lower() != "fat32":
+        return None
+    from core.diskpart import resolve_write_mode
+    from core.iso import largest_iso_file_size
+
+    try:
+        effective = resolve_write_mode(write_mode, image)
+    except Exception:
+        logger.debug(
+            "could not resolve write mode for FAT32 preflight",
+            exc_info=True,
+        )
+        return None
+    if effective == "dd":
+        return None
+    largest = largest_iso_file_size(image)
+    if largest is None:
+        return (
+            "could not inspect the image's file sizes (no readable "
+            "ISO9660 tree), so a FAT32 copy cannot be proven safe. "
+            "Pick NTFS or exFAT in --filesystem, or write raw (DD)."
+        )
+    if largest > 0xFFFFFFFF:
+        return (
+            "the image contains a file over 4 GiB — FAT32 cannot store "
+            "it. Pick NTFS or exFAT in --filesystem, or write raw (DD)."
+        )
+    return None
 
 
 def _check_fake_drive(drive: dict[str, Any], assume_yes: bool) -> int | None:
@@ -1527,15 +1786,27 @@ def _cmd_flash(opts: dict[str, object]) -> int:
             if bypass_error:
                 return _result("fail", bypass_error, EXIT_USAGE)
         write_mode = _effective_write_mode(opts, write_image)
-        image_size = os.path.getsize(write_image)
-        drive_capacity = _drive_capacity(drive)
-        if image_size > drive_capacity:
-            return _result(
-                "fail",
-                f"image is larger than the target drive "
-                f"({image_size:,} bytes vs {drive_capacity:,} bytes)",
-                EXIT_USAGE,
-            )
+        filesystem = str(opts.get("filesystem", "fat32"))
+        fat32_problem = _fat32_preflight(write_image, filesystem, write_mode)
+        if fat32_problem:
+            return _result("fail", fat32_problem, EXIT_USAGE)
+        problem = _payload_capacity_problem(write_image, drive)
+        if problem:
+            return _result("fail", problem, EXIT_USAGE)
+        # A-05: a compressed image is extracted to a disposable directory,
+        # so the resume manifest must live beside the archive and validate
+        # the archive's identity, not the temp payload path.
+        manifest_path: str | None = None
+        origin_path: str | None = None
+        origin_size: int | None = None
+        origin_sha256: str | None = None
+        if compressed and bool(opts.get("resume")):
+            from core.jobs import source_sha256
+
+            manifest_path = image + ".flint_job.json"
+            origin_path = image
+            origin_size = os.path.getsize(image)
+            origin_sha256 = source_sha256(image)
         letters = drive.get("letters") or (
             [drive["letter"]] if drive.get("letter") else []
         )
@@ -1544,7 +1815,7 @@ def _cmd_flash(opts: dict[str, object]) -> int:
             drive["physical_path"],
             letters=letters,
             partition_scheme=str(opts.get("partition-scheme", "auto")),
-            filesystem=str(opts.get("filesystem", "fat32")),
+            filesystem=filesystem,
             write_mode=write_mode,
             verify_after_write=verify,
             resume=bool(opts.get("resume")),
@@ -1552,6 +1823,10 @@ def _cmd_flash(opts: dict[str, object]) -> int:
             target_fingerprint=str(
                 drive.get("serial") or drive.get("physical_path")
             ),
+            manifest_path=manifest_path,
+            origin_path=origin_path,
+            origin_size=origin_size,
+            origin_sha256=origin_sha256,
         )
         started = time.monotonic()
         ok, message = _run_worker(worker)
@@ -1660,6 +1935,15 @@ def _cmd_wipe(opts: dict[str, object]) -> int:
             "refusing to wipe the system disk (the OS is running from this drive)",
             EXIT_USAGE,
         )
+    # Validation first, dry-run second: a dry run must not print (or accept)
+    # a method the real run would reject.  A-11: validate before the
+    # destructive confirmation too, so an invalid --method never asks the
+    # operator to type a serial for an operation that cannot run.
+    method = str(opts.get("method", "zero")).lower()
+    if method not in WIPE_METHODS:
+        return _result(
+            "fail", f"--method must be one of {', '.join(WIPE_METHODS)}", EXIT_USAGE
+        )
     issue = _confirm_drive(
         drive,
         str(opts.get("confirm", "")),
@@ -1667,13 +1951,6 @@ def _cmd_wipe(opts: dict[str, object]) -> int:
     )
     if issue:
         return _result("fail", issue, EXIT_USAGE)
-    # Validation first, dry-run second: a dry run must not print (or accept)
-    # a method the real run would reject.
-    method = str(opts.get("method", "zero")).lower()
-    if method not in WIPE_METHODS:
-        return _result(
-            "fail", f"--method must be one of {', '.join(WIPE_METHODS)}", EXIT_USAGE
-        )
     if opts.get("dry-run"):
         _eprint("DRY RUN — would wipe:")
         _eprint(f"  drive: {drive.get('model') or drive.get('name')} ({drive['physical_path']})")
@@ -1906,6 +2183,15 @@ def _cmd_queue(opts: dict[str, object]) -> int:
             "drive not found — run 'flint list' to see available drives",
             EXIT_USAGE,
         )
+    # A-03: the same defense-in-depth refusal as flash/wipe/deploy. The
+    # detector normally excludes the OS disk, but --yes must never turn a
+    # misclassified record into a wiped system drive.
+    if _is_system_disk(drive):
+        return _result(
+            "fail",
+            "refusing to write the system disk (the OS is running from this drive)",
+            EXIT_USAGE,
+        )
     issue = _confirm_drive(
         drive,
         str(opts.get("confirm", "")),
@@ -1944,11 +2230,22 @@ def _cmd_queue(opts: dict[str, object]) -> int:
             bypass_error = _bypass_tpm_error(opts, [write_image])
             if bypass_error:
                 return _result("fail", bypass_error, EXIT_USAGE)
+            write_mode = _effective_write_mode(opts, write_image)
+            # A-04/A-07: the authoritative checks run on the extracted
+            # payload, before the writer can partition or format the drive.
+            problem = _payload_capacity_problem(write_image, drive)
+            if problem:
+                return _result("fail", problem, EXIT_USAGE)
+            fat32_problem = _fat32_preflight(
+                write_image, "fat32", write_mode
+            )
+            if fat32_problem:
+                return _result("fail", fat32_problem, EXIT_USAGE)
             worker = UsbWriter(
                 write_image,
                 drive["physical_path"],
                 letters=letters,
-                write_mode=_effective_write_mode(opts, write_image),
+                write_mode=write_mode,
                 verify_after_write=verify,
                 bypass_tpm=bypass_tpm,
             )
@@ -1972,7 +2269,7 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
     the same policy as the GUI's fleet mode (core.fleet): skipped drives
     never re-flash, non-fitting drives are passed over, a failed flash
     aborts immediately, Ctrl+C between flashes cancels."""
-    from core.decompress import decompress_image
+    from core.decompress import decompress_image, is_compressed, payload_size
     from core.fleet import FleetSession, pick_candidate
     from core.writer import UsbWriter
 
@@ -2052,6 +2349,22 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
     try:
         while time.monotonic() < end:
             drives = _detect_drives(detector)
+            # A-03: fleet mode must refuse the system disk even if a custom
+            # or misclassified drive source hands it over. One detector
+            # result is shared by every candidate in this tick; an unknown
+            # identification fails closed instead of flashing on a guess.
+            system_paths = detector._system_disk_paths()
+            if system_paths is None:
+                return _result(
+                    "fail",
+                    "system disk could not be identified; refusing fleet mode",
+                    EXIT_FAIL,
+                )
+            drives = [
+                drive
+                for drive in drives
+                if not _is_system_disk(drive, system_paths)
+            ]
             # L11: every fleet honours --parallel, not only single-image
             # ones — one campaign job per target drive.
             if parallel > 1:
@@ -2086,10 +2399,21 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                     # bookkeeping source); the rest ride along in the job.
                     image = session.images[0]
                     image_size = os.path.getsize(image)
+                    payload = payload_size(image)
                     digest = source_sha256(image)
+                    compressed = is_compressed(image)
                     jobs: list[CampaignJob] = []
                     for drive in candidates:
                         capacity = _drive_capacity(drive)
+                        # A-04: the fleet's fit check and the manifest use
+                        # the extracted payload, not the archive wrapper.
+                        if payload is not None and capacity < payload:
+                            return _result(
+                                "fail",
+                                f"image is larger than target "
+                                f"{_serial_of(drive)}",
+                                EXIT_USAGE,
+                            )
                         fingerprint = str(
                             drive.get("serial") or drive.get("physical_path")
                         )
@@ -2097,6 +2421,10 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                             source_path=image,
                             source_size=image_size,
                             source_sha256=digest,
+                            payload_size=payload,
+                            origin_path=image if compressed else None,
+                            origin_size=image_size if compressed else None,
+                            origin_sha256=digest if compressed else None,
                             target_fingerprint=fingerprint,
                             target_size=capacity,
                             options={
@@ -2143,13 +2471,28 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                                 problem = _bypass_tpm_error(opts, [write_image])
                                 if problem:
                                     raise RuntimeError(problem)
+                                # A-04/A-07: the preflight above used the
+                                # archive metadata; these checks use the
+                                # extracted payload before the writer can
+                                # partition or format the target.
+                                problem = _payload_capacity_problem(
+                                    write_image, drive
+                                )
+                                if problem:
+                                    raise RuntimeError(problem)
+                                write_mode = _effective_write_mode(
+                                    opts, write_image
+                                )
+                                problem = _fat32_preflight(
+                                    write_image, "fat32", write_mode
+                                )
+                                if problem:
+                                    raise RuntimeError(problem)
                                 worker = UsbWriter(
                                     write_image,
                                     str(drive["physical_path"]),
                                     letters=letters,
-                                    write_mode=_effective_write_mode(
-                                        opts, write_image
-                                    ),
+                                    write_mode=write_mode,
                                     verify_after_write=verify,
                                     bypass_tpm=bool(opts.get("bypass-tpm")),
                                     target_fingerprint=(
@@ -2227,11 +2570,24 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                     problem = _bypass_tpm_error(opts, [write_image])
                     if problem:
                         return _result("fail", problem, EXIT_USAGE)
+                    # A-04/A-07: authoritative payload-based checks before
+                    # the writer repartitions or formats anything.
+                    problem = _payload_capacity_problem(write_image, drive)
+                    if problem:
+                        session.mark_failed()
+                        return _result("fail", problem, EXIT_FAIL)
+                    write_mode = _effective_write_mode(opts, write_image)
+                    problem = _fat32_preflight(
+                        write_image, "fat32", write_mode
+                    )
+                    if problem:
+                        session.mark_failed()
+                        return _result("fail", problem, EXIT_FAIL)
                     worker = UsbWriter(
                         write_image,
                         str(drive["physical_path"]),
                         letters=letters,
-                        write_mode=_effective_write_mode(opts, write_image),
+                        write_mode=write_mode,
                         verify_after_write=verify,
                         bypass_tpm=bool(opts.get("bypass-tpm")),
                     )
@@ -2359,13 +2715,43 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                 return _result("fail", "job target drive is not connected", EXIT_USAGE)
             if _is_system_disk(drive):
                 return _result("fail", "refusing to run on the system disk", EXIT_USAGE)
-            from core.decompress import decompress_image
+            from core.decompress import decompress_image, is_compressed, payload_size
             from core.writer import UsbWriter
 
             letters = drive.get("letters") or (
                 [drive["letter"]] if drive.get("letter") else []
             )
             options = dict(manifest.options)
+            # A-05: an older manifest records only the archive identity.
+            # Derive the stable origin from it so the writer can validate
+            # the archive instead of the disposable extracted payload.
+            origin_path: str | None = None
+            origin_size: int | None = None
+            origin_sha256: str | None = None
+            if is_compressed(source):
+                origin_path = manifest.origin_path or manifest.source_path
+                origin_size = (
+                    manifest.origin_size
+                    if manifest.origin_size is not None
+                    else manifest.source_size
+                )
+                origin_sha256 = (
+                    manifest.origin_sha256 or manifest.source_sha256
+                )
+                expected = (
+                    manifest.payload_size
+                    if manifest.payload_size is not None
+                    else payload_size(source)
+                )
+                if expected is not None and expected > _drive_capacity(drive):
+                    manifest.state = "failed"
+                    manifest.error = "image is larger than target"
+                    save_manifest(path, manifest)
+                    return _result(
+                        "fail",
+                        f"image is larger than target {_serial_of(drive)}",
+                        EXIT_USAGE,
+                    )
             with ExitStack() as run_stack:
                 try:
                     write_image = run_stack.enter_context(
@@ -2380,6 +2766,20 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                 bypass_error = _bypass_tpm_error(opts, [write_image])
                 if bypass_error:
                     return _result("fail", bypass_error, EXIT_USAGE)
+                # A-04/A-07: authoritative payload checks before any write.
+                problem = _payload_capacity_problem(write_image, drive)
+                if problem:
+                    manifest.state = "failed"
+                    manifest.error = problem
+                    save_manifest(path, manifest)
+                    return _result("fail", problem, EXIT_USAGE)
+                write_mode = _effective_write_mode(opts, write_image)
+                problem = _fat32_preflight(write_image, "fat32", write_mode)
+                if problem:
+                    manifest.state = "failed"
+                    manifest.error = problem
+                    save_manifest(path, manifest)
+                    return _result("fail", problem, EXIT_USAGE)
                 worker = UsbWriter(
                     write_image,
                     str(drive["physical_path"]),
@@ -2388,10 +2788,13 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                     verify_after_write=bool(options.get("verify_after_write", False)),
                     verify_sha256=bool(options.get("verify_sha256", True)),
                     bad_block_scan=bool(options.get("bad_block_scan", False)),
-                    write_mode=_effective_write_mode(opts, write_image),
+                    write_mode=write_mode,
                     resume=True,
                     target_fingerprint=manifest.target_fingerprint,
                     manifest_path=str(path),
+                    origin_path=origin_path,
+                    origin_size=origin_size,
+                    origin_sha256=origin_sha256,
                 )
                 manifest.state = "writing"
                 manifest.error = None
@@ -2486,13 +2889,18 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
         _eprint(f"  bypass-tpm: {bool(opts.get('bypass-tpm'))}")
         return _result("ok", "dry run - no changes made", EXIT_OK)
 
-    from core.decompress import decompress_image
+    from core.decompress import decompress_image, is_compressed, payload_size
     from core.paths import APP_DIR
     from core.writer import DEFAULT_CHUNK_SIZE, UsbWriter
 
     image = images[0]
     image_size = os.path.getsize(image)
     image_digest = source_sha256(image)
+    payload = payload_size(image)
+    compressed = is_compressed(image)
+    # A-04: preflight on the payload when the format can report it; the
+    # extracted size is re-checked authoritatively inside run_job.
+    fit_size = payload if payload is not None else image_size
     options = {
         "chunk_size": DEFAULT_CHUNK_SIZE,
         "verify_after_write": verify,
@@ -2502,13 +2910,17 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
     jobs: list[CampaignJob] = []
     for drive in selected:
         capacity = _drive_capacity(drive)
-        if capacity < image_size:
+        if capacity < fit_size:
             return _result("fail", f"image is larger than target {_serial_of(drive)}", EXIT_USAGE)
         fingerprint = str(drive.get("serial") or drive.get("physical_path"))
         manifest = JobManifest(
             source_path=image,
             source_size=image_size,
             source_sha256=image_digest,
+            payload_size=payload,
+            origin_path=image if compressed else None,
+            origin_size=image_size if compressed else None,
+            origin_sha256=image_digest if compressed else None,
             target_fingerprint=fingerprint,
             target_size=capacity,
             options=options,
@@ -2538,11 +2950,20 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
             problem = _bypass_tpm_error(opts, [write_image])
             if problem:
                 raise RuntimeError(problem)
+            # A-04/A-07: re-check against the extracted payload before the
+            # writer can partition/format the target.
+            problem = _payload_capacity_problem(write_image, drive)
+            if problem:
+                raise RuntimeError(problem)
+            write_mode = _effective_write_mode(opts, write_image)
+            problem = _fat32_preflight(write_image, "fat32", write_mode)
+            if problem:
+                raise RuntimeError(problem)
             worker = UsbWriter(
                 write_image,
                 str(drive["physical_path"]),
                 letters=letters,
-                write_mode=_effective_write_mode(opts, write_image),
+                write_mode=write_mode,
                 verify_after_write=verify,
                 bypass_tpm=bool(opts.get("bypass-tpm")),
                 target_fingerprint=job.manifest.target_fingerprint,
@@ -3119,7 +3540,7 @@ def _validate_write_opts(command: str, opts: dict[str, object]) -> str | None:
     return None
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     _ensure_cli_stdio()
     global _JSON, _QUIET
     # L21: one stderr handler for every core logger, configured here and
@@ -3279,3 +3700,20 @@ def main(argv: list[str] | None = None) -> int:
         hint = _winerror_hint(exc)
         message = f"internal error: {exc}" + (f" \u2014 {hint}" if hint else "")
         return _result("fail", message, EXIT_FAIL)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point that also feeds the UAC relay's completion protocol.
+
+    The elevated child reports ``started <pid>`` before doing any work and
+    ``exited <rc>`` when it finishes.  That lets the parent bound only the
+    UAC prompt while still waiting indefinitely for a long write.
+    """
+    status_path = _elevation_status_begin()
+    try:
+        rc = _main(argv)
+    except BaseException:
+        _elevation_status_end(status_path, EXIT_FAIL)
+        raise
+    _elevation_status_end(status_path, rc)
+    return rc

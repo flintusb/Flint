@@ -55,6 +55,187 @@ def _gzip_isize(path: str) -> int | None:
     return isize or None
 
 
+def _xz_vli(data: bytes, pos: int) -> tuple[int | None, int]:
+    """Decode one XZ variable-length integer (7 bits per byte)."""
+    value = 0
+    for index in range(9):
+        if pos >= len(data):
+            return None, pos
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << (7 * index)
+        if not byte & 0x80:
+            return value, pos
+    return None, pos
+
+
+def _xz_uncompressed_size(path: str) -> int | None:
+    """Sum the uncompressed sizes declared in the XZ stream index."""
+    try:
+        size = os.path.getsize(path)
+        if size < 24:
+            return None
+        with open(path, "rb") as f:
+            f.seek(size - 12)
+            footer = f.read(12)
+            if len(footer) != 12 or footer[10:12] != b"YZ":
+                return None
+            # The footer's backward-size field is the index size / 4 - 1.
+            index_size = (int.from_bytes(footer[4:8], "little") + 1) * 4
+            index_start = size - 12 - index_size
+            if index_start < 0 or index_size > 64 * 1024 * 1024:
+                return None
+            f.seek(index_start)
+            index = f.read(index_size)
+    except OSError:
+        return None
+    if len(index) != index_size or not index or index[0] != 0:
+        return None
+    count, pos = _xz_vli(index, 1)
+    if count is None or count > 10_000_000:
+        return None
+    total = 0
+    for _ in range(count):
+        _unpadded, pos = _xz_vli(index, pos)
+        uncompressed, pos = _xz_vli(index, pos)
+        if uncompressed is None:
+            return None
+        total += uncompressed
+    return total
+
+
+_ZSTD_MAGIC = 0xFD2FB528
+_ZSTD_SKIPPABLE_MASK = 0xFFFFFFF0
+_ZSTD_SKIPPABLE_MAGIC = 0x184D2A50
+
+
+def _zstd_uncompressed_size(path: str) -> int | None:
+    """Sum the declared content sizes of a (possibly multi-frame) Zstd file.
+
+    Pure format parsing: it never decompresses, so it works without the
+    optional ``zstandard`` package.  Frames that omit their content size
+    return ``None`` (the caller falls back to the compressed size).
+    """
+    total = 0
+    try:
+        with open(path, "rb") as f:
+            file_size = os.path.getsize(path)
+            while f.tell() < file_size:
+                magic_bytes = f.read(4)
+                if len(magic_bytes) != 4:
+                    return None
+                magic = int.from_bytes(magic_bytes, "little")
+                if (magic & _ZSTD_SKIPPABLE_MASK) == _ZSTD_SKIPPABLE_MAGIC:
+                    skip_bytes = f.read(4)
+                    if len(skip_bytes) != 4:
+                        return None
+                    f.seek(int.from_bytes(skip_bytes, "little"), os.SEEK_CUR)
+                    continue
+                if magic != _ZSTD_MAGIC:
+                    return None
+                descriptor_bytes = f.read(1)
+                if len(descriptor_bytes) != 1:
+                    return None
+                descriptor = descriptor_bytes[0]
+                fcs_flag = descriptor >> 6
+                single_segment = bool(descriptor & 0x20)
+                checksum = bool(descriptor & 0x04)
+                dict_flag = descriptor & 0x03
+                if not single_segment and len(f.read(1)) != 1:
+                    return None
+                dict_size = {0: 0, 1: 1, 2: 2, 3: 4}[dict_flag]
+                if dict_size and len(f.read(dict_size)) != dict_size:
+                    return None
+                if fcs_flag == 0:
+                    fcs_size = 1 if single_segment else 0
+                else:
+                    fcs_size = {1: 2, 2: 4, 3: 8}[fcs_flag]
+                if fcs_size:
+                    raw = f.read(fcs_size)
+                    if len(raw) != fcs_size:
+                        return None
+                    content_size = int.from_bytes(raw, "little")
+                    if fcs_flag == 1:
+                        content_size += 256
+                else:
+                    content_size = None
+                while True:
+                    block_header = f.read(3)
+                    if len(block_header) != 3:
+                        return None
+                    header = int.from_bytes(block_header, "little")
+                    last_block = header & 0x01
+                    block_type = (header >> 1) & 0x03
+                    block_size = header >> 3
+                    if block_type == 3:
+                        return None
+                    # An RLE block stores one byte that expands to block_size.
+                    skip = 1 if block_type == 1 else block_size
+                    f.seek(skip, os.SEEK_CUR)
+                    if last_block:
+                        break
+                if checksum:
+                    f.seek(4, os.SEEK_CUR)
+                if content_size is None:
+                    return None
+                total += content_size
+    except OSError:
+        return None
+    return total
+
+
+def _zip_uncompressed_size(path: str) -> int | None:
+    """Size of the zip entry that :func:`decompress_image` will extract."""
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            candidates = [
+                info
+                for info in zf.infolist()
+                if not info.is_dir() and info.file_size > 0
+            ]
+    except (OSError, zipfile.BadZipFile):
+        return None
+    if not candidates:
+        return None
+    return max(info.file_size for info in candidates)
+
+
+def payload_size(path: str) -> int | None:
+    """Best-effort size of the bytes that writing *path* will produce.
+
+    Plain images return their file size.  Compressed images use metadata
+    where the format carries a trustworthy hint: the selected zip entry's
+    declared size, a usable gzip ISIZE, the XZ index, or the Zstd frame
+    headers.  ``None`` means the size is unknown; a destructive caller
+    must re-check ``os.path.getsize(extracted)`` before writing.
+    """
+    fmt = compressed_format(path)
+    if fmt is None:
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return None
+    if fmt == ".zip":
+        return _zip_uncompressed_size(path)
+    if fmt == ".gz":
+        try:
+            compressed = os.path.getsize(path)
+        except OSError:
+            return None
+        isize = _gzip_isize(path)
+        # A wrapped (>= 4 GiB) value is smaller than the compressed input.
+        if isize is not None and isize >= compressed:
+            return isize
+        return None
+    if fmt == ".xz":
+        return _xz_uncompressed_size(path)
+    if fmt == ".zst":
+        return _zstd_uncompressed_size(path)
+    return None
+
+
 def _required_expanded_size(path: str, fmt: str) -> int:
     """Bytes of temp space that expanding *path* is expected to need."""
     try:

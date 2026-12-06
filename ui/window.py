@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,7 @@ from core import iso as iso_mod
 from core.backup import BackupWorker
 from core.bootcheck import probe_bootability
 from core.clone import CloneWorker
+from core.diskpart import resolve_write_mode
 from core.drives import DriveDetector, DrivePoller
 from core.eject import TRANSIENT_FAILURES, eject_drive
 from core.fleet import FleetSession
@@ -98,6 +100,7 @@ from ui.widgets import (
     DriveChip,
     FakeCapacityWorker,
     HelpButton,
+    IsoDetectWorker,
     IsoDropZone,
     IsoWorker,
     NavItem,
@@ -180,6 +183,24 @@ _NAV_TITLES = {
 # running QThread is never destroyed while its run() is on the stack.
 _SHUTDOWN_ZOMBIES: list[QThread] = []
 
+# A-06: one resolved writer configuration shared by the direct flash and
+# every queue/fleet item.  The booleans drive the confirmation copy; the
+# kwargs are handed to UsbWriter unchanged.
+@dataclass
+class _WritePlan:
+    kwargs: dict[str, Any]
+    persist: bool
+    wtg: bool
+    bypass_tpm: bool
+
+
+# A-06: images at or below this size are inspected on the GUI thread.  The
+# detection is cheap for the small fixtures the queue tests use, and keeping
+# it synchronous preserves the "queue starts immediately" contract.  Larger
+# images go through IsoDetectWorker so opening an ISO tree never freezes the
+# window between writes.
+_QUEUE_INLINE_DETECT_BYTES = 8 * 1024 * 1024
+
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
@@ -256,6 +277,16 @@ class MainWindow(QMainWindow):
         self._queue_sidecar_index = 0
         self._queue_sidecar_image = ""
         self._queue_sidecar_drive: dict[str, Any] | None = None
+        # A-06: per-item ISO detection for queue/fleet writes.  The drop
+        # zone's _iso_* flags describe a different image, so a queue item
+        # must carry its own linux/windows/hybrid result into the shared
+        # writer-option preflight.
+        self._queue_probe_worker: IsoDetectWorker | None = None
+        self._queue_probe_index = 0
+        self._queue_probe_image = ""
+        self._queue_probe_drive: dict[str, Any] | None = None
+        self._queue_flags: tuple[bool, bool, bool] | None = None
+        self._queue_flags_image = ""
         # U20: non-destructive counterfeit-capacity probe.
         self._fake_worker: FakeCapacityWorker | None = None
         # U09: unfinished job manifests offered back to the queue.
@@ -610,6 +641,10 @@ class MainWindow(QMainWindow):
             or (
                 self._sidecar_worker is not None
                 and self._sidecar_worker.isRunning()
+            )
+            or (
+                self._queue_probe_worker is not None
+                and self._queue_probe_worker.isRunning()
             )
             # W2: the counterfeit-capacity probe and the update
             # checker/downloader/digest fetcher are in-flight work too;
@@ -2398,6 +2433,7 @@ class MainWindow(QMainWindow):
             self._writer,
             self._hash_worker,
             self._sidecar_worker,
+            self._queue_probe_worker,
             self._fake_worker,
             self._page_verifier,
             self._verifier,
@@ -3631,6 +3667,8 @@ class MainWindow(QMainWindow):
             self._hash_worker.cancel()
         if self._sidecar_worker is not None:
             self._sidecar_worker.cancel()
+        if self._queue_probe_worker is not None:
+            self._queue_probe_worker.cancel()
         if self._page_verifier is not None:
             self._page_verifier.cancel()
         if self._verifier is not None:
@@ -3675,6 +3713,122 @@ class MainWindow(QMainWindow):
             return None
         return current
 
+    def _writer_plan(
+        self,
+        image: str,
+        *,
+        is_linux: bool,
+        is_windows: bool,
+        is_hybrid: bool,
+    ) -> tuple[_WritePlan | None, str | None]:
+        """Resolve writer options and run the destructive preflight.
+
+        A-06: the direct flash and every queue/fleet item share this one
+        implementation, so persistence, Windows To Go, TPM bypass and the
+        FAT32 >4 GiB guard cannot silently diverge.  Returns ``(plan,
+        None)`` or ``(None, message)``.
+        """
+        expert = bool(settings.get("expert_mode"))
+        wtg = bool(expert and is_windows and self._wtg_toggle.isChecked())
+        persist = bool(
+            expert and is_linux and self._persistence_toggle.isChecked()
+        )
+        bypass_tpm = bool(
+            expert and is_windows and self._tpm_bypass_toggle.isChecked()
+        )
+        mode = self._mode_combo.currentData() if expert else "auto"
+        if is_hybrid and mode == "filecopy":
+            return None, "Hybrid ISO detected \u2014 raw write required"
+        if (persist or wtg) and mode != "filecopy":
+            return (
+                None,
+                (
+                    "Persistence / Windows To Go require File copy mode "
+                    "\u2014 enable it in Expert options"
+                ),
+            )
+        if bypass_tpm and mode != "filecopy":
+            # Auto-switch to file-copy mode for TPM bypass.
+            index = self._mode_combo.findData("filecopy")
+            if index >= 0:
+                self._mode_combo.setCurrentIndex(index)
+                mode = "filecopy"
+        persistence_size_mb = 1024
+        if persist:
+            raw = self._persistence_size.text().strip() or "1024"
+            try:
+                persistence_size_mb = int(raw)
+                if self._persistence_unit.currentData() == "gb":
+                    persistence_size_mb *= 1024
+            except ValueError:
+                return None, "Persistence size must be a whole number of MB/GB"
+            if persistence_size_mb <= 0:
+                return None, "Persistence size must be greater than zero"
+            if persistence_size_mb > 65536:
+                return None, "Persistence size is capped at 64 GiB"
+        filesystem = (
+            self._filesystem_combo.currentData() if expert else "fat32"
+        )
+        # Use the same effective-mode resolution as the writer: an "auto"
+        # image that lands on DD writes no filesystem, so FAT32's 4 GiB
+        # per-file limit does not apply to it.
+        try:
+            effective_mode = resolve_write_mode(str(mode), image)
+        except Exception:
+            logger.debug(
+                "could not resolve write mode for %s", image, exc_info=True
+            )
+            effective_mode = str(mode)
+        if effective_mode != "dd" and filesystem == "fat32":
+            largest = iso_mod.largest_iso_file_size(image)
+            if largest is None:
+                return (
+                    None,
+                    (
+                        "Could not inspect the image's file sizes \u2014 a "
+                        "FAT32 copy cannot be proven safe. Pick NTFS or "
+                        "exFAT in Expert mode, or write raw (DD)."
+                    ),
+                )
+            if largest > 0xFFFFFFFF:
+                return (
+                    None,
+                    (
+                        "The image contains a file over 4 GiB \u2014 FAT32 "
+                        "cannot store it. Pick NTFS or exFAT in Expert mode, "
+                        "or write raw (DD)."
+                    ),
+                )
+        kwargs: dict[str, Any] = {
+            "verify_after_write": self._verify_toggle.isChecked(),
+            "verify_sha256": self._verify_sha_toggle.isChecked(),
+            "bad_block_scan": self._bad_block_toggle.isChecked(),
+            "bad_block_retries": self._bad_block_retries_value(),
+        }
+        if expert:
+            kwargs.update(
+                {
+                    "partition_scheme": self._partition_combo.currentData(),
+                    "target_system": self._target_combo.currentData(),
+                    "filesystem": filesystem,
+                    "write_mode": mode,
+                    "persistence": persist,
+                    "persistence_size_mb": persistence_size_mb,
+                    "windows_to_go": wtg,
+                    "bypass_tpm": bypass_tpm,
+                    "chunk_size": self._buffer_combo.currentData()
+                    * 1024
+                    * 1024,
+                    "use_native": self._native_toggle.isChecked(),
+                }
+            )
+        return _WritePlan(
+            kwargs=kwargs,
+            persist=persist,
+            wtg=wtg,
+            bypass_tpm=bypass_tpm,
+        ), None
+
     def _on_flash_clicked(self) -> None:
         # C2: a still-decompressing selection is busy as well (its worker is
         # running), but the generic busy refusal hides *why*; check the
@@ -3714,91 +3868,32 @@ class MainWindow(QMainWindow):
         drive = self._current_drive
         name = drive["model"] or drive["name"]
         iso_name = os.path.basename(iso)
-        expert = bool(settings.get("expert_mode"))
-        wtg = bool(
-            expert
-            and self._iso_windows
-            and self._wtg_toggle.isChecked()
+        plan, problem = self._writer_plan(
+            iso,
+            is_linux=self._iso_linux,
+            is_windows=self._iso_windows,
+            is_hybrid=self._iso_hybrid,
         )
-        persist = bool(
-            expert
-            and self._iso_linux
-            and self._persistence_toggle.isChecked()
-        )
-        bypass_tpm = bool(
-            expert
-            and self._iso_windows
-            and self._tpm_bypass_toggle.isChecked()
-        )
-        mode = self._mode_combo.currentData() if expert else "auto"
-        if self._iso_hybrid and mode == "filecopy":
-            self._progress.set_error(
-                "Hybrid ISO detected \u2014 raw write required"
-            )
+        if plan is None:
+            self._progress.set_error(problem or "Invalid writer options")
             return
-        if (persist or wtg) and mode != "filecopy":
-            self._progress.set_error(
-                "Persistence / Windows To Go require File copy mode "
-                "\u2014 enable it in Expert options"
-            )
-            return
-        if bypass_tpm and mode != "filecopy":
-            # Auto-switch to file-copy mode for TPM bypass.
-            index = self._mode_combo.findData("filecopy")
-            if index >= 0:
-                self._mode_combo.setCurrentIndex(index)
-                mode = "filecopy"
-        persistence_size_mb = 1024
-        if persist:
-            raw = self._persistence_size.text().strip() or "1024"
-            try:
-                persistence_size_mb = int(raw)
-                if self._persistence_unit.currentData() == "gb":
-                    persistence_size_mb *= 1024
-            except ValueError:
-                self._progress.set_error(
-                    "Persistence size must be a whole number of MB/GB"
-                )
-                return
-            if persistence_size_mb <= 0:
-                self._progress.set_error(
-                    "Persistence size must be greater than zero"
-                )
-                return
-            if persistence_size_mb > 65536:
-                self._progress.set_error(
-                    "Persistence size is capped at 64 GiB"
-                )
-                return
-        filesystem = (
-            self._filesystem_combo.currentData() if expert else "fat32"
-        )
-        if not self._iso_hybrid and mode != "dd" and filesystem == "fat32":
-            largest = iso_mod.largest_iso_file_size(iso)
-            if largest > 0xFFFFFFFF:
-                self._progress.set_error(
-                    "The image contains a file over 4 GiB \u2014 FAT32 "
-                    "cannot store it. Pick NTFS or exFAT in Expert mode, "
-                    "or write raw (DD)."
-                )
-                return
         confirm_text = self._confirm_text(drive, iso)
         if self._iso_hybrid:
             confirm_text += (
                 "\n\nHybrid ISO: the image is written raw (DD) so its MBR "
                 "boot record is preserved."
             )
-        elif wtg:
+        elif plan.wtg:
             confirm_text += (
                 "\n\nWindows To Go: the drive becomes a portable Windows "
                 "workspace (NTFS, bootable via dism/bcdboot)."
             )
-        elif persist:
+        elif plan.persist:
             confirm_text += (
                 "\n\nPersistence: a casper-rw / live persistence store is "
                 "created on the drive."
             )
-        if bypass_tpm:
+        if plan.bypass_tpm:
             confirm_text += (
                 "\n\nTPM bypass: boot.wim will be patched to skip Windows 11 "
                 "TPM, Secure Boot and RAM checks."
@@ -3844,31 +3939,8 @@ class MainWindow(QMainWindow):
         drive_letters = current.get("letters") or (
             [current["letter"]] if current.get("letter") else []
         )
-        writer_kwargs: dict[str, Any] = {
-            "verify_after_write": self._verify_toggle.isChecked(),
-            "verify_sha256": self._verify_sha_toggle.isChecked(),
-            "bad_block_scan": self._bad_block_toggle.isChecked(),
-            "bad_block_retries": self._bad_block_retries_value(),
-        }
-        if expert:
-            writer_kwargs.update(
-                {
-                    "partition_scheme": self._partition_combo.currentData(),
-                    "target_system": self._target_combo.currentData(),
-                    "filesystem": self._filesystem_combo.currentData(),
-                    "write_mode": mode,
-                    "persistence": persist,
-                    "persistence_size_mb": persistence_size_mb,
-                    "windows_to_go": wtg,
-                    "bypass_tpm": bypass_tpm,
-                    "chunk_size": self._buffer_combo.currentData()
-                    * 1024
-                    * 1024,
-                    "use_native": self._native_toggle.isChecked(),
-                }
-            )
         self._begin_write(
-            iso, drive_path, drive_letters, writer_kwargs, current
+            iso, drive_path, drive_letters, plan.kwargs, current
         )
 
     def _begin_write(
@@ -5053,11 +5125,90 @@ class MainWindow(QMainWindow):
             else:
                 self._fail_queue(reason)
             return
-        # U14: per-item safety — an unreadable or mismatching sidecar
-        # blocks the item cheaply (digest unknown here; the writer hashes
-        # the image itself during verification). Locating one is a stat;
-        # evaluating it is a file read, so that part runs on a worker and
-        # resumes through _on_queue_sidecar_checked.
+        # A-06: the queue has no drop-zone analysis of its own. Small
+        # images are detected inline (preserving the synchronous start the
+        # queue/fleet state machine relies on); larger ISO trees are
+        # inspected on a worker before the shared writer plan runs.
+        flags = self._inline_queue_flags(image)
+        if flags is not None:
+            self._queue_flags = flags
+            self._queue_flags_image = image
+            self._queue_sidecar_step(index, selected)
+            return
+        if (
+            self._queue_probe_worker is not None
+            and self._queue_probe_worker.isRunning()
+        ):
+            return
+        self._queue_probe_index = index
+        self._queue_probe_image = image
+        self._queue_probe_drive = selected
+        worker = IsoDetectWorker(image)
+        self._queue_probe_worker = worker
+        worker.detected.connect(self._on_queue_probe_done)
+        worker.start()
+
+    def _inline_queue_flags(
+        self, image: str
+    ) -> tuple[bool, bool, bool] | None:
+        """Detect one queue image, or return ``None`` when it is too large."""
+        try:
+            size = os.path.getsize(image)
+        except OSError:
+            size = 0
+        if size > _QUEUE_INLINE_DETECT_BYTES:
+            return None
+        try:
+            return (
+                iso_mod.detect_linux_iso(image),
+                iso_mod.detect_windows_iso(image),
+                iso_mod.is_hybrid_iso(image),
+            )
+        except Exception:
+            logger.exception("queue image detection failed for %s", image)
+            return (False, False, False)
+
+    def _on_queue_probe_done(
+        self,
+        path: str,
+        is_linux: bool,
+        is_windows: bool,
+        is_hybrid: bool,
+    ) -> None:
+        worker = self._queue_probe_worker
+        if worker is None:
+            return
+        self._queue_probe_worker = None
+        self._retire(worker)
+        if not self._queue_probe_image or path != self._queue_probe_image:
+            return
+        image = self._queue_probe_image
+        index = self._queue_probe_index
+        selected = self._queue_probe_drive
+        self._queue_probe_image = ""
+        self._queue_flags = (is_linux, is_windows, is_hybrid)
+        self._queue_flags_image = image
+        self._queue_sidecar_step(index, selected)
+
+    def _queue_sidecar_step(
+        self, index: int, selected: dict[str, Any] | None
+    ) -> None:
+        """U14: per-item safety check between detection and the writer.
+
+        An unreadable or mismatching sidecar blocks the item cheaply
+        (digest unknown here; the writer hashes the image itself during
+        verification). Locating one is a stat; evaluating it is a file
+        read, so that part runs on a worker and resumes through
+        ``_on_queue_sidecar_checked``.
+        """
+        images = (
+            self._fleet.images
+            if self._fleet is not None and self._fleet_busy
+            else self._queue_items
+        )
+        if selected is None or index >= len(images):
+            return
+        image = images[index]
         if checksum_mod.find_sidecar(image) is None:
             self._continue_queue_item(index, selected)
             return
@@ -5110,26 +5261,38 @@ class MainWindow(QMainWindow):
         letters = selected.get("letters") or (
             [selected["letter"]] if selected.get("letter") else []
         )
-        expert = bool(settings.get("expert_mode"))
-        writer_kwargs = {
-            "verify_after_write": self._verify_toggle.isChecked(),
-            "verify_sha256": self._verify_sha_toggle.isChecked(),
-            "bad_block_scan": self._bad_block_toggle.isChecked(),
-            "bad_block_retries": self._bad_block_retries_value(),
-        }
-        if expert:
-            writer_kwargs.update(
-                {
-                    "partition_scheme": self._partition_combo.currentData(),
-                    "target_system": self._target_combo.currentData(),
-                    "filesystem": self._filesystem_combo.currentData(),
-                    "write_mode": self._mode_combo.currentData(),
-                    "chunk_size": self._buffer_combo.currentData()
-                    * 1024
-                    * 1024,
-                    "use_native": self._native_toggle.isChecked(),
-                }
-            )
+        flags = (
+            self._queue_flags
+            if self._queue_flags_image == image
+            else None
+        )
+        if flags is None:
+            # Defensive fallback: every normal path records the flags
+            # before reaching here, but never silently drop expert options
+            # if a caller invokes this directly.
+            try:
+                flags = (
+                    iso_mod.detect_linux_iso(image),
+                    iso_mod.detect_windows_iso(image),
+                    iso_mod.is_hybrid_iso(image),
+                )
+            except Exception:
+                logger.exception(
+                    "queue image detection failed for %s", image
+                )
+                flags = (False, False, False)
+        plan, problem = self._writer_plan(
+            image,
+            is_linux=flags[0],
+            is_windows=flags[1],
+            is_hybrid=flags[2],
+        )
+        if plan is None:
+            if self._fleet_busy:
+                self._disarm_fleet(problem or "Invalid writer options")
+            else:
+                self._fail_queue(problem or "Invalid writer options")
+            return
         drive_path = self._drive_path_for(selected)
         if not drive_path:
             self._fail_queue(f"could not resolve drive path for {selected.get('letter', '?')}")
@@ -5138,7 +5301,7 @@ class MainWindow(QMainWindow):
             image,
             drive_path,
             letters,
-            writer_kwargs,
+            plan.kwargs,
             selected,
         )
 

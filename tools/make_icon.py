@@ -77,7 +77,7 @@ def bmp_data(size, px):
         1,
         32,
         0,
-        len(px) * 4,
+        len(px),
         0,
         0,
         0,
@@ -91,7 +91,13 @@ def bmp_data(size, px):
             b, g, r, a = px[i], px[i + 1], px[i + 2], px[i + 3]
             row += struct.pack("<BBBB", b, g, r, a)
         rows.append(row)
-    return header + b"".join(rows)
+    # A-14: a 32 bpp ICO still declares biHeight = size * 2 and therefore
+    # must carry the 1 bpp AND mask after the XOR bitmap. A zero mask means
+    # "use the alpha channel"; omitting it makes stricter parsers read past
+    # the declared payload. biSizeImage stays the XOR size.
+    mask_stride = ((size + 31) // 32) * 4
+    and_mask = b"\x00" * (mask_stride * size)
+    return header + b"".join(rows) + and_mask
 
 
 def write_ico(path):

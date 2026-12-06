@@ -89,6 +89,23 @@ class TestCapacityGate:
             img, _drive(size_gb=0.000001, size_bytes=1_500)
         )
 
+    def test_compressed_image_is_measured_by_its_payload(self, tmp_path):
+        """A-04: a small archive must not hide an oversized payload."""
+        import gzip
+
+        archive = tmp_path / "big.img.gz"
+        archive.write_bytes(gzip.compress(b"\x00" * 4096))
+        img = str(archive)
+        session = fleet.FleetSession(images=[img])
+
+        assert not session.fits_on_drive(
+            img, _drive(size_gb=0.000001, size_bytes=1024)
+        )
+        assert session.fits_on_drive(
+            img, _drive(size_gb=0.000001, size_bytes=8192)
+        )
+        assert session.image_sizes()[img] == 4096
+
     def test_all_images_must_fit_for_candidate(self, tmp_path):
         small = _image(tmp_path, "a.iso", size=1_000)
         big = _image(tmp_path, "b.iso", size=2_000)

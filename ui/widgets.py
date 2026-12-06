@@ -324,6 +324,7 @@ class DecompressWorker(QThread):
     def run(self) -> None:
         from core.decompress import decompress_image
 
+        completed = False
         try:
             if self.isInterruptionRequested():
                 return
@@ -346,11 +347,25 @@ class DecompressWorker(QThread):
                 return
             if self.isInterruptionRequested():
                 return
+            completed = True
             self.done.emit(self._path, True, extracted_path, self._tmp_dir)
         except Exception as exc:
             logger.exception("DecompressWorker failed for %s", self._path)
             self.last_error = str(exc) or type(exc).__name__
             self.done.emit(self._path, False, "", "")
+        finally:
+            # A-09: a failed/cancelled extraction owns nothing the caller
+            # can use. Remove the zone-created temp directory here, inside
+            # the worker, so the GUI thread never deletes a directory that
+            # may still have an open handle. Only directories this feature
+            # created are touched.
+            if not completed:
+                self._remove_tmp_dir()
+
+    def _remove_tmp_dir(self) -> None:
+        name = os.path.basename(os.path.normpath(self._tmp_dir))
+        if name.startswith("flint-decompress-"):
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
     def cancel(self) -> None:
         """W2: shutdown calls this through ``IsoDropZone.live_workers``.
@@ -1002,9 +1017,9 @@ class IsoDropZone(QFrame):
         resolved = self.path
         if resolved is None or self._hash_finished:
             return
-        size = DriveDetector.format_size(
-            os.path.getsize(resolved) if os.path.isfile(resolved) else 0
-        )
+        # A-10: _size_text catches the OSError from a file that vanished
+        # between the isfile stat and the size read.
+        size = self._size_text(resolved) or DriveDetector.format_size(0)
         self._set_meta(False, f"{size} \u00b7 Reading image\u2026 {percent}%")
 
     def _on_hash_eta(self, seconds: int) -> None:
@@ -1016,9 +1031,8 @@ class IsoDropZone(QFrame):
             return
         if seconds <= 0:
             return
-        size = DriveDetector.format_size(
-            os.path.getsize(resolved) if os.path.isfile(resolved) else 0
-        )
+        # A-10: same guarded size read as _on_hash_progress.
+        size = self._size_text(resolved) or DriveDetector.format_size(0)
         if seconds < 60:
             eta_str = f"~{seconds}s"
         elif seconds < 3600:
