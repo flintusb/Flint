@@ -261,6 +261,47 @@ def validate_write_options(
         raise ValueError(f"unsupported target system: {target_system}")
 
 
+def _build_partition_only_script(
+    drive_number: int, partition_scheme: str, target_system: str = "auto"
+) -> str:
+    """Fallback diskpart script when the disk is already in the target style."""
+    scheme = resolve_partition_scheme(partition_scheme, target_system)
+    lines = [
+        f"select disk {int(drive_number)}",
+        "create partition primary",
+    ]
+    if scheme == "mbr":
+        lines.append("active")
+    lines.append("assign")
+    return "\n".join(lines) + "\n"
+
+
+def _write_temp_script(script: str) -> str:
+    fd, script_path = tempfile.mkstemp(prefix="flint-diskpart-", suffix=".txt")
+    # The script file is intentionally left in %TEMP% for inspection; the OS
+    # cleans it up eventually.
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(script)
+    return script_path
+
+
+def _is_already_target_style_error(exc: OSError) -> bool:
+    msg = str(exc).lower()
+    return "not mbr formatted" in msg or "not gpt formatted" in msg
+
+
+def _ensure_partition_style(drive_number: int, scheme: str) -> None:
+    """Initialize a RAW disk to *scheme* (GPT/MBR) so DiskPart won't default to MBR."""
+    style = "GPT" if scheme == "gpt" else "MBR"
+    script = (
+        f"$n = {int(drive_number)}; "
+        "$d = Get-Disk -Number $n; "
+        "if ($d.PartitionStyle -eq 'RAW') "
+        f"{{ Initialize-Disk -Number $n -PartitionStyle {style} }}"
+    )
+    _run([_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script])
+
+
 def prepare_partition(
     drive_number: int,
     partition_scheme: str,
@@ -276,12 +317,22 @@ def prepare_partition(
     # "auto", which made the target_system setting a no-op.
     scheme = resolve_partition_scheme(partition_scheme, target_system)
     script = build_diskpart_script(drive_number, scheme, target_system)
-    fd, script_path = tempfile.mkstemp(prefix="flint-diskpart-", suffix=".txt")
-    # The script file is intentionally left in %TEMP% for inspection; the OS
-    # cleans it up eventually.
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(script)
-    _run([_DISKPART, "/s", script_path])
+    script_path = _write_temp_script(script)
+    try:
+        _run([_DISKPART, "/s", script_path])
+    except OSError as exc:
+        if not _is_already_target_style_error(exc):
+            raise
+        # `clean` succeeded, but `convert <scheme>` failed because the disk is
+        # either already in that partition style or uninitialized (RAW). Ensure
+        # RAW disks are initialized to `scheme` so `create partition primary`
+        # doesn't silently fall back to MBR, then create the partition.
+        _ensure_partition_style(drive_number, scheme)
+        fallback_script = _build_partition_only_script(
+            drive_number, scheme, target_system
+        )
+        fallback_path = _write_temp_script(fallback_script)
+        _run([_DISKPART, "/s", fallback_path])
     letter = resolve_drive_letter(drive_number)
     run_format(letter, filesystem)
     return letter

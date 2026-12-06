@@ -617,6 +617,65 @@ def test_prepare_partition_aborts_when_diskpart_fails(monkeypatch):
     assert len(calls) == 1, "format must not run after a failed clean"
 
 
+@pytest.mark.parametrize(
+    "scheme,error_stdout,expected_script",
+    [
+        (
+            "gpt",
+            (
+                "DiskPart succeeded in cleaning the disk.\n"
+                "The disk you specified is not MBR formatted.\n"
+                "Please select an empty MBR disk to convert."
+            ),
+            "select disk 2\ncreate partition primary\nassign\n",
+        ),
+        (
+            "mbr",
+            (
+                "DiskPart succeeded in cleaning the disk.\n"
+                "The disk you specified is not GPT formatted.\n"
+                "Please select an empty GPT disk to convert."
+            ),
+            "select disk 2\ncreate partition primary\nactive\nassign\n",
+        ),
+    ],
+)
+def test_prepare_partition_retries_without_convert_when_already_target_style(
+    monkeypatch, scheme, error_stdout, expected_script
+):
+    diskpart_scripts = []
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        argv = list(args[0])
+        calls.append(argv)
+        if argv[0].endswith("diskpart.exe"):
+            with open(argv[2], encoding="utf-8") as handle:
+                diskpart_scripts.append(handle.read())
+            if len(diskpart_scripts) == 1:
+                return _FakeResult(stdout=error_stdout, returncode=1)
+            return _FakeResult()
+        if argv[0].endswith("powershell.exe"):
+            return _FakeResult(stdout="E\n")
+        return _FakeResult()
+
+    monkeypatch.setattr(diskpart.subprocess, "run", fake_run)
+    letter = diskpart.prepare_partition(2, scheme, "fat32")
+    assert letter == "E"
+    assert len(diskpart_scripts) == 2
+    assert f"convert {scheme}" in diskpart_scripts[0]
+    assert diskpart_scripts[1] == expected_script
+    expected_style = "GPT" if scheme == "gpt" else "MBR"
+    assert [os.path.basename(argv[0]) for argv in calls] == [
+        "diskpart.exe",
+        "powershell.exe",
+        "diskpart.exe",
+        "powershell.exe",
+        "format.com",
+    ]
+    assert f"-PartitionStyle {expected_style}" in calls[1][-1]
+
+
 def test_prepare_partition_aborts_when_no_letter_is_assigned(monkeypatch):
     calls = []
 
