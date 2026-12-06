@@ -4,4 +4,4 @@ Keep in sync with ``version_info.txt`` (PyInstaller metadata) and
 ``setup.py`` when bumping.
 """
 
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.1.4"
