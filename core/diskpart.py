@@ -290,6 +290,10 @@ def _is_already_target_style_error(exc: OSError) -> bool:
     return "not mbr formatted" in msg or "not gpt formatted" in msg
 
 
+def _is_no_volume_error(exc: OSError) -> bool:
+    return "no volume specified" in str(exc).lower()
+
+
 def _ensure_partition_style(drive_number: int, scheme: str) -> None:
     """Initialize a RAW disk to *scheme* (GPT/MBR) so DiskPart won't default to MBR."""
     style = "GPT" if scheme == "gpt" else "MBR"
@@ -298,6 +302,27 @@ def _ensure_partition_style(drive_number: int, scheme: str) -> None:
         "$d = Get-Disk -Number $n; "
         "if ($d.PartitionStyle -eq 'RAW') "
         f"{{ Initialize-Disk -Number $n -PartitionStyle {style} }}"
+    )
+    _run([_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script])
+
+
+def _assign_drive_letter_ps(drive_number: int) -> None:
+    """Assign a drive letter via Storage cmdlets when DiskPart `assign` sees no volume."""
+    script = (
+        f"$n = {int(drive_number)}; "
+        "Update-Disk -Number $n -ErrorAction SilentlyContinue; "
+        "for ($i = 0; $i -lt 10; $i++) { "
+        "$p = Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Type -ne 'Reserved' -and $_.PartitionNumber -ge 1 } | "
+        "Select-Object -First 1; "
+        "if ($p) { "
+        "if (-not $p.DriveLetter) { "
+        "$p | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction SilentlyContinue "
+        "}; "
+        "break "
+        "}; "
+        "Start-Sleep -Milliseconds 300 "
+        "}"
     )
     _run([_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script])
 
@@ -321,18 +346,25 @@ def prepare_partition(
     try:
         _run([_DISKPART, "/s", script_path])
     except OSError as exc:
-        if not _is_already_target_style_error(exc):
+        if _is_already_target_style_error(exc):
+            # `clean` succeeded, but `convert <scheme>` failed because the disk
+            # is already in that style or RAW. Ensure RAW disks are initialized
+            # to `scheme`, then create the partition without `convert`.
+            _ensure_partition_style(drive_number, scheme)
+            fallback_script = _build_partition_only_script(
+                drive_number, scheme, target_system
+            )
+            fallback_path = _write_temp_script(fallback_script)
+            try:
+                _run([_DISKPART, "/s", fallback_path])
+            except OSError as fallback_exc:
+                if not _is_no_volume_error(fallback_exc):
+                    raise
+                _assign_drive_letter_ps(drive_number)
+        elif _is_no_volume_error(exc):
+            _assign_drive_letter_ps(drive_number)
+        else:
             raise
-        # `clean` succeeded, but `convert <scheme>` failed because the disk is
-        # either already in that partition style or uninitialized (RAW). Ensure
-        # RAW disks are initialized to `scheme` so `create partition primary`
-        # doesn't silently fall back to MBR, then create the partition.
-        _ensure_partition_style(drive_number, scheme)
-        fallback_script = _build_partition_only_script(
-            drive_number, scheme, target_system
-        )
-        fallback_path = _write_temp_script(fallback_script)
-        _run([_DISKPART, "/s", fallback_path])
     letter = resolve_drive_letter(drive_number)
     run_format(letter, filesystem)
     return letter

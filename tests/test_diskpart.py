@@ -676,6 +676,48 @@ def test_prepare_partition_retries_without_convert_when_already_target_style(
     assert f"-PartitionStyle {expected_style}" in calls[1][-1]
 
 
+def test_prepare_partition_assigns_letter_via_ps_when_no_volume_specified(
+    monkeypatch,
+):
+    calls = []
+    diskpart_count = 0
+
+    def fake_run(*args, **kwargs):
+        nonlocal diskpart_count
+        argv = list(args[0])
+        calls.append(argv)
+        if argv[0].endswith("diskpart.exe"):
+            diskpart_count += 1
+            if diskpart_count == 1:
+                return _FakeResult(
+                    stdout="The disk you specified is not MBR formatted.",
+                    returncode=1,
+                )
+            return _FakeResult(
+                stdout=(
+                    "DiskPart succeeded in creating the specified partition.\n"
+                    "There is no volume specified."
+                ),
+                returncode=1,
+            )
+        if argv[0].endswith("powershell.exe"):
+            return _FakeResult(stdout="E\n")
+        return _FakeResult()
+
+    monkeypatch.setattr(diskpart.subprocess, "run", fake_run)
+    letter = diskpart.prepare_partition(2, "gpt", "fat32")
+    assert letter == "E"
+    assert [os.path.basename(argv[0]) for argv in calls] == [
+        "diskpart.exe",
+        "powershell.exe",
+        "diskpart.exe",
+        "powershell.exe",
+        "powershell.exe",
+        "format.com",
+    ]
+    assert "Add-PartitionAccessPath" in calls[3][-1]
+
+
 def test_prepare_partition_aborts_when_no_letter_is_assigned(monkeypatch):
     calls = []
 
