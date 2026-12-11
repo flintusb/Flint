@@ -411,11 +411,17 @@ def test_load_native_writer_propagates_runtime_error(monkeypatch):
 
 
 class _FakeNative:
+    HANDLE_API = 1
+
     def __init__(self):
         self.calls = []
+        self.handles = []
 
-    def native_write(self, path, device_path, chunk_size, progress=None):
+    def native_write(
+        self, path, device_path, chunk_size, progress=None, device_handle=None
+    ):
         self.calls.append((path, device_path, chunk_size))
+        self.handles.append(device_handle)
         return os.path.getsize(path)
 
 
@@ -450,6 +456,7 @@ def test_writer_inner_python_path_uses_chunk_size(tmp_path, monkeypatch):
 
 def test_writer_inner_native_dispatch(tmp_path, monkeypatch):
     w, _ = _monkeypatched_writer(monkeypatch, tmp_path, use_native=True)
+    monkeypatch.setattr(w, "_open_drive", lambda: 12345)
     fake = _FakeNative()
     monkeypatch.setitem(sys.modules, "core._native_writer", fake)
     results = []
@@ -460,6 +467,8 @@ def test_writer_inner_native_dispatch(tmp_path, monkeypatch):
     assert fake.calls == [
         (w.iso_path, w.drive_path, 4096)
     ]
+    # RR-02: the validated handle is the one handed to the extension.
+    assert fake.handles == [12345]
     assert results == [(True, "")]
     assert w.chunk_size == 4096
 
@@ -490,7 +499,11 @@ def test_writer_chunk_size_clamped_to_minimum():
 class _ShortNative:
     """Extension that reports fewer bytes than it actually copied."""
 
-    def native_write(self, path, device_path, chunk_size, progress=None):
+    HANDLE_API = 1
+
+    def native_write(
+        self, path, device_path, chunk_size, progress=None, device_handle=None
+    ):
         return 1
 
 
@@ -1028,11 +1041,15 @@ def test_wipe_cancel_inside_write_retry_reports_cancelled(monkeypatch):
     assert 1234 in closed  # drive handle still released
 
 
-def test_native_dispatch_closes_preflight_handle_before_native(tmp_path, monkeypatch):
-    """L01: the Python pre-flight handle must be closed BEFORE the native
-    extension reopens the device with dwShareMode = 0, otherwise the native
-    open hits ERROR_SHARING_VIOLATION (32)."""
+def test_native_dispatch_uses_and_then_closes_the_preflight_handle(
+    tmp_path, monkeypatch
+):
+    """RR-02: the validated pre-flight handle is the one native I/O uses.
+
+    (It used to be closed first so the extension could reopen the device;
+    that reopen was exactly the drive-swap window.)"""
     w, _ = _monkeypatched_writer(monkeypatch, tmp_path, use_native=True)
+    monkeypatch.setattr(w, "_open_drive", lambda: 12345)
     events: list[str] = []
     real_close = writer.ctypes.windll.kernel32.CloseHandle
 
@@ -1045,8 +1062,17 @@ def test_native_dispatch_closes_preflight_handle_before_native(tmp_path, monkeyp
     )
 
     class _OrderingNative:
-        def native_write(self, path, device_path, chunk_size, progress=None):
-            events.append("native-write")
+        HANDLE_API = 1
+
+        def native_write(
+            self,
+            path,
+            device_path,
+            chunk_size,
+            progress=None,
+            device_handle=None,
+        ):
+            events.append(f"native-write:{device_handle}")
             return os.path.getsize(path)
 
     monkeypatch.setitem(sys.modules, "core._native_writer", _OrderingNative())
@@ -1055,7 +1081,8 @@ def test_native_dispatch_closes_preflight_handle_before_native(tmp_path, monkeyp
 
     w.run()
 
-    assert events == ["close-handle", "native-write"]  # close strictly first
+    # The handle stays open for the native write, then is released.
+    assert events == ["native-write:12345", "close-handle"]
     assert results == [(True, "")]
 
 

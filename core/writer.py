@@ -521,15 +521,33 @@ class UsbWriter(QThread):
         if self.use_native and not self.resume:
             native_mod = _load_native_writer()
             if native_mod is not None:
-                # L01: the extension reopens the device with dwShareMode = 0,
-                # so this Python-side pre-flight handle (FILE_SHARE_READ) must
-                # be released FIRST or the native open fails with
-                # ERROR_SHARING_VIOLATION (32).  handle = None also keeps the
-                # later finally blocks from double-closing it.
-                kernel32().CloseHandle(handle)
-                handle = None
-                self._run_native(native_mod, total)
-                return
+                is_device_path = self.drive_path.upper().startswith("\\\\.\\")
+                if is_device_path:
+                    # RR-02: keep the identity-validated handle open and hand
+                    # it to the extension. Reopening the device by path (the
+                    # old flow) would re-introduce the drive-swap window that
+                    # the handle check just closed.
+                    if getattr(native_mod, "HANDLE_API", 0):
+                        try:
+                            self._run_native(native_mod, total, handle)
+                        finally:
+                            # This branch returns before the write loop's
+                            # finally, so the validated handle is closed here.
+                            kernel32().CloseHandle(handle)
+                            handle = None
+                        return
+                    logger.warning(
+                        "native writer has no handle API; using the "
+                        "validated Python write path"
+                    )
+                else:
+                    # Regular files (tests/utility use) carry no device
+                    # identity worth preserving; keep the historical
+                    # path-based native write.
+                    kernel32().CloseHandle(handle)
+                    handle = None
+                    self._run_native(native_mod, total)
+                    return
 
         source_written = 0
         manifest: jobs.JobManifest | None = None
@@ -710,12 +728,19 @@ class UsbWriter(QThread):
             self.done.emit(False, "cancelled")
             return
 
-    def _run_native(self, native_mod: Any, total: int) -> None:
+    def _run_native(
+        self,
+        native_mod: Any,
+        total: int,
+        device_handle: int | None = None,
+    ) -> None:
         """Raw write through the compiled native extension.
 
-        The extension opens both files itself (CreateFile with
-        FILE_FLAG_NO_BUFFERING); the volume locks taken by ``run()`` still
-        apply. Progress is reported from the per-chunk callback.
+        The extension reads the source itself. For a physical device the
+        already-open, identity-validated *device_handle* is passed through
+        (RR-02) so the bytes go to exactly the device that was checked; for
+        regular files the historical path-based open is kept. Progress is
+        reported from the per-chunk callback.
         """
         written = 0
         durations: deque[float] = deque(maxlen=self.SPEED_WINDOW)
@@ -750,9 +775,18 @@ class UsbWriter(QThread):
 
         self.phase.emit("Writing (native)")
         try:
-            written = native_mod.native_write(
-                self.iso_path, self.drive_path, self.chunk_size, on_progress
-            )
+            if device_handle is not None:
+                written = native_mod.native_write(
+                    self.iso_path,
+                    self.drive_path,
+                    self.chunk_size,
+                    on_progress,
+                    device_handle=device_handle,
+                )
+            else:
+                written = native_mod.native_write(
+                    self.iso_path, self.drive_path, self.chunk_size, on_progress
+                )
             # B35: a short stream is a failed write, never a 100% one.  The
             # extension checks this too, but a stale .pyd may not.
             if written < total:

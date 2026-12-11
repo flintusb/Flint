@@ -95,7 +95,12 @@ def _is_launcher_exe(path: str) -> bool:
 
 
 def _ensure_admin(settings: Any) -> None:
-    if ctypes.windll.shell32.IsUserAnAdmin():
+    # Imported here, not at module scope: core.deviceio touches
+    # ctypes.windll at import time, and the friendly non-Windows exit above
+    # must run first on other platforms.
+    from core.deviceio import shell32, user32
+
+    if shell32().IsUserAnAdmin():
         _log("already elevated")
         return
     # Respect user preference: ask before auto-elevating.
@@ -110,7 +115,7 @@ def _ensure_admin(settings: Any) -> None:
             MB_YESNO = 0x04
             MB_TOPMOST = 0x40000
             IDYES = 6
-            res = ctypes.windll.user32.MessageBoxW(
+            res = user32().MessageBoxW(
                 None,
                 "Flint requires administrator privileges to access raw disks.\n\nElevate now?",
                 "Flint — elevation required",
@@ -136,11 +141,11 @@ def _ensure_admin(settings: Any) -> None:
         args = sys.argv
     _log(f"not elevated; spawning runas: {exe} {args}")
     params = subprocess.list2cmdline(args)
-    result = ctypes.windll.shell32.ShellExecuteW(
+    result = shell32().ShellExecuteW(
         None, "runas", exe, params, None, 10  # SW_SHOWDEFAULT
     )
     _log(f"ShellExecuteW returned {result}")
-    if result <= 32:
+    if result is None or result <= 32:
         _log(f"elevation failed (error {result}); continuing without admin")
         return
     sys.exit(0)

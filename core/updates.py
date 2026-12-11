@@ -24,6 +24,13 @@ from typing import Any
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.checksum import parse_sidecar
+from core.update_manifest import (
+    MANIFEST_ASSET_NAME,
+    SIGNATURE_ASSET_NAME,
+    UpdateManifest,
+    UpdateManifestError,
+    authorize_update,
+)
 from core.version import APP_VERSION
 
 _DEFAULT_URL = "https://api.github.com/repos/flintusb/Flint/releases/latest"
@@ -106,8 +113,13 @@ def download_and_verify(
     progress: Callable[[int, int], None] | None = None,
     timeout: float = 30.0,
     is_cancelled: Callable[[], bool] | None = None,
+    expected_size: int | None = None,
 ) -> tuple[bool, str]:
     """Stream ``url`` to ``dest`` and verify its SHA-256 when provided.
+
+    ``expected_size``, when given, is the length the signed update manifest
+    declares: a file of any other length is rejected even if the server's
+    Content-Length agreed with the truncated stream.
 
     Returns ``(True, digest)`` on success, ``(False, "cancelled")`` when
     ``is_cancelled()`` turns true mid-stream (the partial file is removed),
@@ -158,6 +170,18 @@ def download_and_verify(
         except OSError:
             pass
         return False, f"download incomplete ({done:,} of {total:,} bytes)"
+    if expected_size is not None and done != expected_size:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return (
+            False,
+            (
+                f"download incomplete ({done:,} of {expected_size:,} bytes "
+                "from the signed manifest)"
+            ),
+        )
     hexdigest = digest.hexdigest()
     if expected_sha256 and hexdigest != expected_sha256.lower():
         try:
@@ -207,12 +231,17 @@ class UpdateDownloadWorker(QThread):
     finished_download = pyqtSignal(bool, str)
 
     def __init__(
-        self, url: str, dest: str, expected_sha256: str | None
+        self,
+        url: str,
+        dest: str,
+        expected_sha256: str | None,
+        expected_size: int | None = None,
     ) -> None:
         super().__init__()
         self._url = url
         self._dest = dest
         self._expected = expected_sha256
+        self._expected_size = expected_size
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -226,6 +255,7 @@ class UpdateDownloadWorker(QThread):
             self._expected,
             progress=lambda done, total: self.progress.emit(done, total),
             is_cancelled=lambda: self._cancelled,
+            expected_size=self._expected_size,
         )
         if self._cancelled and not ok:
             # Shutdown asked for this: do not pop an error dialog over a
@@ -255,6 +285,31 @@ class DigestFetchWorker(QThread):
         self.done.emit(self._url or "", digest or "")
 
 
+class ManifestFetchWorker(QThread):
+    """Background fetch + signature verification of the update manifest."""
+
+    finished_manifest = pyqtSignal(bool, str, object)
+
+    def __init__(
+        self, release: dict[str, Any], current_version: str
+    ) -> None:
+        super().__init__()
+        self._release = release
+        self._current_version = current_version
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        ok, message, manifest = fetch_signed_manifest(
+            self._release, current_version=self._current_version
+        )
+        if self._cancelled:
+            return
+        self.finished_manifest.emit(ok, message, manifest)
+
+
 def default_download_path(version: str) -> str:
     """``~/Downloads/flint-<version>.exe`` (fall back to home)."""
     downloads = Path.home() / "Downloads"
@@ -271,6 +326,77 @@ def sidecar_digest_url(release: dict[str, Any]) -> str | None:
             if isinstance(url, str):
                 return url
     return None
+
+
+def release_manifest_assets(
+    release: dict[str, Any],
+) -> tuple[str, str] | None:
+    """URLs of the signed manifest and its detached signature, if both exist."""
+    urls: dict[str, str] = {}
+    for asset in release.get("assets") or []:
+        name = asset.get("name")
+        url = asset.get("browser_download_url")
+        if name in (MANIFEST_ASSET_NAME, SIGNATURE_ASSET_NAME) and isinstance(
+            url, str
+        ):
+            urls[name] = url
+    manifest = urls.get(MANIFEST_ASSET_NAME)
+    signature = urls.get(SIGNATURE_ASSET_NAME)
+    if manifest is None or signature is None:
+        return None
+    return manifest, signature
+
+
+def _fetch_bytes(url: str, limit: int, timeout: float = 8.0) -> bytes:
+    """Download a small asset with a hard size cap."""
+    request = urllib.request.Request(url, headers={"User-Agent": _UA})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = bytes(response.read(limit + 1))
+    if len(data) > limit:
+        raise OSError(f"response from {url} exceeds {limit} bytes")
+    return data
+
+
+def fetch_signed_manifest(
+    release: dict[str, Any],
+    *,
+    current_version: str,
+    keys: dict[str, tuple[int, int]] | None = None,
+    timeout: float = 8.0,
+) -> tuple[bool, str, UpdateManifest | None]:
+    """Fetch and authenticate the release's update manifest.
+
+    Returns ``(True, "", manifest)`` only when the signature verifies
+    against a pinned key, the manifest names this release, and it is newer
+    than ``current_version``. Any failure is ``(False, reason, None)``;
+    callers must not download the executable in that case.
+    """
+    assets = release_manifest_assets(release)
+    if assets is None:
+        return (
+            False,
+            (
+                "this release has no signed update manifest "
+                f"({MANIFEST_ASSET_NAME} + {SIGNATURE_ASSET_NAME})"
+            ),
+            None,
+        )
+    manifest_url, signature_url = assets
+    try:
+        data = _fetch_bytes(manifest_url, 64 * 1024, timeout)
+        signature = _fetch_bytes(signature_url, 8 * 1024, timeout).decode(
+            "ascii", "replace"
+        )
+        manifest = authorize_update(
+            data,
+            signature,
+            current_version=current_version,
+            keys=keys,
+            expected_tag=str(release.get("tag_name") or "") or None,
+        )
+    except (OSError, UpdateManifestError) as exc:
+        return False, str(exc), None
+    return True, "", manifest
 
 
 def fetch_sidecar_digest(url: str | None, timeout: float = 8.0) -> str | None:

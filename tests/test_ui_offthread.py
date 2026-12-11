@@ -3,6 +3,7 @@ on the GUI thread, and the fast paths stay synchronous."""
 
 import hashlib
 import os
+import threading
 import time
 from typing import ClassVar
 
@@ -268,6 +269,124 @@ def test_queue_item_with_matching_sidecar_starts(
         w._shutdown()
 
 
+def test_sidecar_worker_reports_cancelled_when_interrupted(
+    qapp, monkeypatch
+):
+    import core.checksum as checksum_mod
+    from ui.widgets import SidecarCheckWorker
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_check(image, digest, sidecar_dir=None):
+        started.set()
+        release.wait(5)
+        return "ok", "detail"
+
+    monkeypatch.setattr(checksum_mod, "check_sidecar", slow_check)
+    worker = SidecarCheckWorker("img.iso", "a" * 64)
+    results: list[tuple] = []
+    worker.checked.connect(lambda *args: results.append(args))
+    worker.start()
+    try:
+        assert started.wait(5)
+        worker.cancel()
+        release.set()
+        assert worker.wait(5000)
+        # The signal crossed threads, so pump the event loop to deliver it.
+        assert _wait_until(lambda: bool(results))
+        # A cancelled check must still report, or the queue never advances.
+        assert results[0][1] == "cancelled"
+    finally:
+        release.set()
+        worker.wait(5000)
+
+
+def test_cancel_during_sidecar_check_resets_queue(
+    qapp, tmp_path, monkeypatch
+):
+    w = _make_window(qapp, tmp_path)
+    try:
+        enabled: list[bool] = []
+        w._queue_active = True
+        w._writing = True
+        w._queue_sidecar_image = "img.iso"
+        w._queue_hash_image = "img.iso"
+        w._sidecar_worker = object()
+        monkeypatch.setattr(w, "_retire", lambda worker: None)
+        monkeypatch.setattr(
+            w, "_set_controls_enabled", lambda value: enabled.append(value)
+        )
+        monkeypatch.setattr(w, "_set_taskbar_progress", lambda *a, **k: None)
+        monkeypatch.setattr(w, "_update_controls_state", lambda: None)
+        begun: list[str] = []
+        monkeypatch.setattr(
+            w, "_begin_write", lambda *a, **k: begun.append("write")
+        )
+        w._on_queue_sidecar_checked("img.iso", "cancelled", "")
+        assert w._queue_active is False
+        assert w._writing is False
+        assert w._queue_sidecar_image == ""
+        assert w._queue_hash_image == ""
+        assert enabled == [True]
+        assert begun == []
+    finally:
+        w._shutdown()
+
+
+def test_cancel_during_sidecar_hash_disarms_fleet(
+    qapp, tmp_path, monkeypatch
+):
+    w = _make_window(qapp, tmp_path)
+
+    class _InterruptedWorker:
+        def isInterruptionRequested(self):
+            return True
+
+    try:
+        disarmed: list[str | None] = []
+        w._queue_hash_worker = _InterruptedWorker()
+        w._queue_hash_image = "img.iso"
+        w._queue_hash_drive = {}
+        w._queue_hash_stamp = (1, 2, 3, 4)
+        w._fleet_busy = True
+        monkeypatch.setattr(w, "_retire", lambda worker: None)
+        monkeypatch.setattr(
+            w,
+            "_disarm_fleet",
+            lambda reason=None: disarmed.append(reason),
+        )
+        w._on_queue_sidecar_hash_done("img.iso", False, "")
+        assert disarmed == ["Fleet mode stopped"]
+        assert w._queue_hash_image == ""
+        assert w._queue_hash_drive is None
+    finally:
+        w._fleet_busy = False
+        w._shutdown()
+
+
+def test_late_sidecar_completion_after_cancel_is_ignored(
+    qapp, tmp_path, monkeypatch
+):
+    w = _make_window(qapp, tmp_path)
+    try:
+        w._queue_active = True
+        w._sidecar_worker = object()
+        monkeypatch.setattr(w, "_retire", lambda worker: None)
+        monkeypatch.setattr(w, "_set_taskbar_progress", lambda *a, **k: None)
+        monkeypatch.setattr(w, "_update_controls_state", lambda: None)
+        begun: list[str] = []
+        monkeypatch.setattr(
+            w, "_begin_write", lambda *a, **k: begun.append("write")
+        )
+        w._cancel_queue_operation()
+        w._on_queue_sidecar_checked("img.iso", "ok", "")
+        assert begun == []
+    finally:
+        w._sidecar_worker = None
+        w._shutdown()
+
+
 def test_fleet_blocks_on_mismatched_sidecar(qapp, tmp_path, monkeypatch):
     from core.fleet import FleetSession
     from ui import window as window_mod
@@ -316,6 +435,96 @@ def test_cached_digest_is_invalidated_when_the_image_changes(
         assert w._fresh_digest(str(image)) is None
         # The stale entry is dropped, not merely hidden.
         assert str(image) not in w._iso_sha256_cache
+    finally:
+        w._shutdown()
+
+
+def test_same_size_replacement_with_preserved_timestamp_is_detected(
+    qapp, tmp_path
+):
+    w = _make_window(qapp, tmp_path)
+    image = tmp_path / "os.img"
+    image.write_bytes(b"first")
+    old = os.stat(image)
+    try:
+        w._remember_digest(str(image), "b" * 64)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"secon")  # same five bytes
+        os.replace(replacement, image)
+        os.utime(image, ns=(old.st_atime_ns, old.st_mtime_ns))
+        # Same size and mtime must not inherit the old validation: the
+        # file identity (volume + file index) changed.
+        assert w._fresh_digest(str(image)) is None
+    finally:
+        w._shutdown()
+
+
+def test_digest_is_not_cached_when_the_file_changed_during_hashing(
+    qapp, tmp_path
+):
+    w = _make_window(qapp, tmp_path)
+    image = tmp_path / "os.img"
+    image.write_bytes(b"first")
+    try:
+        stamp = w._file_stamp(str(image))
+        image.write_bytes(b"changed after hashing started")
+        w._remember_digest(str(image), "c" * 64, stamp=stamp)
+        assert w._fresh_digest(str(image)) is None
+        assert str(image) not in w._iso_sha256_cache
+    finally:
+        w._shutdown()
+
+
+class _HashWorker:
+    def isInterruptionRequested(self):
+        return False
+
+
+def test_queue_hash_refuses_an_image_changed_mid_hash(
+    qapp, tmp_path, monkeypatch
+):
+    w = _make_window(qapp, tmp_path)
+    image = tmp_path / "os.img"
+    image.write_bytes(b"first")
+    try:
+        checked: list[str] = []
+        failures: list[str] = []
+        w._queue_active = True
+        w._queue_hash_worker = _HashWorker()
+        w._queue_hash_image = str(image)
+        w._queue_hash_drive = _drive()
+        w._queue_hash_stamp = w._file_stamp(str(image))
+        monkeypatch.setattr(w, "_retire", lambda worker: None)
+        monkeypatch.setattr(
+            w, "_start_queue_sidecar_check", lambda *a: checked.append("check")
+        )
+        monkeypatch.setattr(w, "_fail_queue", lambda reason: failures.append(reason))
+        image.write_bytes(b"changed")
+        w._on_queue_sidecar_hash_done(str(image), True, "d" * 64)
+        assert failures and "changed" in failures[0]
+        assert checked == []
+    finally:
+        w._shutdown()
+
+
+def test_write_hash_refuses_an_image_changed_mid_hash(
+    qapp, tmp_path, monkeypatch
+):
+    w = _make_window(qapp, tmp_path)
+    image = tmp_path / "os.img"
+    image.write_bytes(b"first")
+    try:
+        begun: list[str] = []
+        w._hash_worker = _HashWorker()
+        w._hash_payload = ("payload",)
+        w._write_hash_stamp = w._file_stamp(str(image))
+        monkeypatch.setattr(w, "_retire", lambda worker: None)
+        monkeypatch.setattr(w, "_reset_after_hash", lambda: None)
+        monkeypatch.setattr(w, "_begin_write", lambda *a: begun.append("write"))
+        image.write_bytes(b"changed")
+        w._on_write_hash_done(str(image), True, "e" * 64)
+        assert begun == []
+        assert "changed" in w._progress.message
     finally:
         w._shutdown()
 

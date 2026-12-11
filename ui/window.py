@@ -66,6 +66,7 @@ from core import iso as iso_mod
 from core.backup import BackupWorker
 from core.bootcheck import probe_bootability
 from core.clone import CloneWorker
+from core.deviceio import shell32, user32
 from core.diskpart import resolve_write_mode
 from core.drives import DriveDetector, DrivePoller
 from core.eject import TRANSIENT_FAILURES, eject_drive
@@ -81,14 +82,20 @@ from core.history import (
 from core.identity import DriveIdentity, matches_drive
 from core.log import apply_log_level
 from core.paths import APP_DIR
+from core.update_manifest import (
+    UPDATE_PUBLIC_KEYS,
+    UpdateManifest,
+    UpdateManifestError,
+    verify_artifact,
+)
 from core.updates import (
-    DigestFetchWorker,
+    ManifestFetchWorker,
     UpdateCheckWorker,
     UpdateDownloadWorker,
     compare_version,
     default_download_path,
     release_executable,
-    sidecar_digest_url,
+    release_manifest_assets,
     version_from_tag,
 )
 from core.verify import VerifyWorker
@@ -112,6 +119,7 @@ from ui.widgets import (
     ToggleSwitch,
     _restyle,
     _windows_uses_dark_mode,
+    file_stamp,
 )
 
 logger = logging.getLogger("flint")
@@ -262,8 +270,9 @@ class MainWindow(QMainWindow):
         self._fleet_drive: dict[str, Any] | None = None
         self._update_checker: UpdateCheckWorker | None = None
         self._update_downloader: UpdateDownloadWorker | None = None
-        self._digest_fetcher: DigestFetchWorker | None = None
+        self._manifest_fetcher: ManifestFetchWorker | None = None
         self._pending_update_path = ""
+        self._pending_update_manifest: UpdateManifest | None = None
         # W4: the image the writer is actually flashing. Queue and fleet runs
         # write images that were never loaded into the drop zone, so the
         # report/history/copy-report must not name the drop-zone selection.
@@ -274,6 +283,7 @@ class MainWindow(QMainWindow):
         # these hold the in-flight one and the payload to resume with.
         self._hash_worker: IsoWorker | None = None
         self._hash_payload: tuple[Any, ...] | None = None
+        self._write_hash_stamp: tuple[int, int, int, int] | None = None
         self._sidecar_worker: SidecarCheckWorker | None = None
         self._queue_sidecar_index = 0
         self._queue_sidecar_image = ""
@@ -285,8 +295,8 @@ class MainWindow(QMainWindow):
         self._queue_hash_index = 0
         self._queue_hash_image = ""
         self._queue_hash_drive: dict[str, Any] | None = None
-        self._queue_hash_stamp: tuple[int, int] | None = None
-        self._iso_sha256_meta: dict[str, tuple[int, int]] = {}
+        self._queue_hash_stamp: tuple[int, int, int, int] | None = None
+        self._iso_sha256_meta: dict[str, tuple[int, int, int, int]] = {}
         # A-06: per-item ISO detection for queue/fleet writes.  The drop
         # zone's _iso_* flags describe a different image, so a queue item
         # must carry its own linux/windows/hybrid result into the shared
@@ -330,6 +340,8 @@ class MainWindow(QMainWindow):
         self._iso_hybrid = False
         self._tray: QSystemTrayIcon | None = None
         self._tb = None
+        self._tb_release = None
+        self._tb_com = False
         self._tb_last_try = 0.0
         self._ejecting = False
         # Deferred eject state: one single-shot timer drives both the
@@ -674,8 +686,8 @@ class MainWindow(QMainWindow):
                 and self._update_downloader.isRunning()
             )
             or (
-                self._digest_fetcher is not None
-                and self._digest_fetcher.isRunning()
+                self._manifest_fetcher is not None
+                and self._manifest_fetcher.isRunning()
             )
         )
 
@@ -1039,7 +1051,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _is_elevated() -> bool:
         try:
-            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+            return bool(shell32().IsUserAnAdmin())
         except Exception:
             logger.exception("_is_elevated check failed")
             return False
@@ -1089,13 +1101,13 @@ class MainWindow(QMainWindow):
         except Exception:
             logger.exception("failed to release single-instance lock")
         try:
-            result = ctypes.windll.shell32.ShellExecuteW(
+            result = shell32().ShellExecuteW(
                 None, "runas", cmd, args, None, 5
             )
         except Exception:
             logger.exception("ShellExecuteW failed during relaunch")
             result = 0
-        if result <= 32:
+        if result is None or result <= 32:
             self._progress.set_error(
                 "Windows declined to run Flint elevated"
             )
@@ -1342,7 +1354,9 @@ class MainWindow(QMainWindow):
         if path != getattr(self._iso_zone, "path", None):
             return
         if ok and digest:
-            self._remember_digest(path, digest)
+            self._remember_digest(
+                path, digest, stamp=self._iso_zone.hash_stamp
+            )
         source = getattr(self._iso_zone, "source_path", None) or path
         if ok and digest:
             # U09: remember the selection the user actually made (the
@@ -2306,12 +2320,16 @@ class MainWindow(QMainWindow):
             self._show_from_tray()
 
     def _init_taskbar(self) -> None:
+        if self._tb is not None:
+            return
         try:
             ole32 = ctypes.windll.ole32
             guid = ctypes.c_ubyte * 16
             clsid = guid()
             iid = guid()
-            ole32.CoInitialize(None)
+            # S_OK and S_FALSE both require a matching CoUninitialize.
+            if ole32.CoInitialize(None) in (0, 1):
+                self._tb_com = True
             ole32.CLSIDFromString(
                 ctypes.c_wchar_p(
                     "{56FDF344-FD6D-11D0-958A-006097C9A090}"
@@ -2348,6 +2366,7 @@ class MainWindow(QMainWindow):
                 return ctypes.WINFUNCTYPE(ctypes.HRESULT, *argtypes)(int(slot))
 
             init = _vfn(3, ctypes.c_void_p)
+            release = _vfn(2, ctypes.c_void_p)
             set_value = _vfn(
                 9,
                 ctypes.c_void_p,
@@ -2358,14 +2377,50 @@ class MainWindow(QMainWindow):
             set_state = _vfn(
                 10, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int
             )
-            if init is None or set_value is None or set_state is None:
+            if (
+                init is None
+                or release is None
+                or set_value is None
+                or set_state is None
+            ):
                 return
             if init(ptr) != 0:
+                # HrInit failed: release the object rather than leaking it.
+                release(ptr)
                 return
             self._tb = (ptr, set_value, set_state)
+            self._tb_release = release
         except Exception:
             logger.exception("_init_taskbar failed to initialize COM taskbar integration")
             self._tb = None
+        finally:
+            if self._tb is None:
+                # Failed part-way: release the COM pointer (if any) and
+                # balance the CoInitialize above instead of leaking both.
+                self._release_taskbar()
+
+    def _release_taskbar(self) -> None:
+        """Release the taskbar COM object and balance our CoInitialize.
+
+        The vtable function pointers are only valid while the COM object
+        lives, so both are dropped together. Called on shutdown and when
+        Explorer restarts (the interface becomes invalid).
+        """
+        tb = self._tb
+        release = self._tb_release
+        self._tb = None
+        self._tb_release = None
+        if tb is not None and release is not None:
+            try:
+                release(tb[0])
+            except Exception:
+                logger.exception("failed to release taskbar COM object")
+        if self._tb_com:
+            self._tb_com = False
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                logger.exception("CoUninitialize failed")
 
     def _set_taskbar_progress(
         self, percent: float | None, error: bool = False
@@ -2393,8 +2448,9 @@ class MainWindow(QMainWindow):
                 set_state(ptr, hwnd, 2)  # TBPF_NORMAL
                 set_value(ptr, hwnd, round(percent), 100)
         except OSError:
-            # Explorer may have restarted — invalidate and retry later.
-            self._tb = None
+            # Explorer may have restarted - the interface is invalid, so
+            # release it (and its vtable pointers) and retry later.
+            self._release_taskbar()
 
     def _show_from_tray(self) -> None:
         self._lifecycle_log(
@@ -2503,7 +2559,7 @@ class MainWindow(QMainWindow):
             self._clone_worker,
             self._update_checker,
             self._update_downloader,
-            self._digest_fetcher,
+            self._manifest_fetcher,
         ) + tuple(zone_workers)
         # Cancel and wait for every live worker with the event loop pumping.
         # Never destroy a running QThread (that aborts the process and
@@ -2539,6 +2595,7 @@ class MainWindow(QMainWindow):
         # do with the thread being stuck. Three intervals give it room.
         if not self._poller.wait(6000):
             self._zombies.append(self._poller)
+        self._release_taskbar()
         for retired in self._retired_workers:
             if retired is not None and not retired.isRunning():
                 retired.deleteLater()
@@ -2665,9 +2722,7 @@ class MainWindow(QMainWindow):
 
     def _native_is_visible(self) -> bool:
         hwnd = int(self.winId())
-        return bool(hwnd) and bool(
-            ctypes.windll.user32.IsWindowVisible(hwnd)
-        )
+        return bool(hwnd) and bool(user32().IsWindowVisible(hwnd))
 
     def _force_show(self) -> None:
         self._lifecycle_log(
@@ -2675,13 +2730,13 @@ class MainWindow(QMainWindow):
         )
         hwnd = int(self.winId())
         if hwnd:
-            user32 = ctypes.windll.user32
-            user32.ShowWindow(hwnd, 5)  # SW_SHOW
-            user32.ShowWindowAsync(hwnd, 5)
+            u = user32()
+            u.ShowWindow(hwnd, 5)  # SW_SHOW
+            u.ShowWindowAsync(hwnd, 5)
             self.show()
             self.raise_()
             self.activateWindow()
-            user32.SetForegroundWindow(hwnd)
+            u.SetForegroundWindow(hwnd)
             self._lifecycle_log(
                 f"_force_show done: native_visible="
                 f"{self._native_is_visible()}"
@@ -4223,6 +4278,7 @@ class MainWindow(QMainWindow):
         if self._tray is not None:
             self._tray.setToolTip("Flint \u2014 Hashing image\u2026")
         worker = IsoWorker(iso)
+        self._write_hash_stamp = self._file_stamp(iso)
         self._hash_worker = worker
         worker.hash_done.connect(self._on_write_hash_done)
         worker.progress.connect(self._progress.set_progress)
@@ -4237,6 +4293,8 @@ class MainWindow(QMainWindow):
         self._retire(worker)
         payload = self._hash_payload
         self._hash_payload = None
+        stamp = self._write_hash_stamp
+        self._write_hash_stamp = None
         if cancelled:
             self._reset_after_hash()
             return
@@ -4246,9 +4304,19 @@ class MainWindow(QMainWindow):
                 "Could not hash the image \u2014 nothing was written"
             )
             return
+        if stamp is not None and self._file_stamp(path) != stamp:
+            # The file changed while it was being hashed: the digest
+            # describes bytes that are no longer on disk. Refuse instead of
+            # caching it or starting a write based on it.
+            self._reset_after_hash()
+            self._progress.set_error(
+                "The image changed while it was being read \u2014 nothing "
+                "was written. Re-select it."
+            )
+            return
         if payload is None:
             return
-        self._remember_digest(path, digest)
+        self._remember_digest(path, digest, stamp=stamp)
         self._begin_write(*payload)
 
     def _reset_after_hash(self) -> None:
@@ -4940,26 +5008,42 @@ class MainWindow(QMainWindow):
             )
             return
         downloadable = asset.get("browser_download_url") or ""
-        # T5: only promise a checksum comparison when the release actually
-        # publishes one.
-        if sidecar_digest_url(data):
-            promise = (
-                "The new version will be downloaded and its SHA-256 "
-                "verified before you can run it."
+        if not UPDATE_PUBLIC_KEYS:
+            dialogs.inform(
+                self,
+                kind="warning",
+                title="Update available",
+                message=(
+                    f"Flint {latest} is available (you have {APP_VERSION}), "
+                    "but this build has no release signing key configured, "
+                    "so it cannot verify an update.\n\n"
+                    "Download it from the release page and verify the "
+                    "published SHA-256 manually."
+                ),
             )
-        else:
-            promise = (
-                "The new version will be downloaded for you. This release "
-                "publishes no checksum, so compare the file against the "
-                "release page before running it."
+            return
+        if release_manifest_assets(data) is None:
+            dialogs.inform(
+                self,
+                kind="warning",
+                title="Update available",
+                message=(
+                    f"Flint {latest} is available (you have {APP_VERSION}), "
+                    "but the release publishes no signed update manifest, "
+                    "so Flint will not download it automatically.\n\n"
+                    "Download it from the release page and verify the "
+                    "published SHA-256 manually."
+                ),
             )
+            return
         result = self._completion(
             self,
             kind="warning",
             title="Update available",
             message=(
                 f"Flint {latest} is available (you have {APP_VERSION}).\n\n"
-                f"{promise}"
+                "The new version will be downloaded and verified against "
+                "the release's signed manifest before you can run it."
             ),
             buttons=[
                 ("Download", "primary", "download"),
@@ -4974,47 +5058,64 @@ class MainWindow(QMainWindow):
     def _start_update_download(
         self, url: str, dest: str, release: dict[str, Any]
     ) -> None:
-        # T6: guard the digest fetch too. The one-shot auto-check timer can
+        # T6: guard the manifest fetch too. The one-shot auto-check timer can
         # fire while this dialog's result is still being processed, and
-        # overwriting a live _digest_fetcher would destroy a running QThread
-        # and leave both 'done' signals connected.
-        if self._update_downloader is not None or self._digest_fetcher is not None:
+        # overwriting a live _manifest_fetcher would destroy a running
+        # QThread and leave both signals connected.
+        if (
+            self._update_downloader is not None
+            or self._manifest_fetcher is not None
+        ):
             return
-        digest_url = sidecar_digest_url(release)
-        if digest_url:
-            self._pending_update_url = url
-            self._pending_update_dest = dest
-            self._digest_fetcher = DigestFetchWorker(digest_url)
-            self._digest_fetcher.done.connect(self._on_digest_fetched)
-            self._digest_fetcher.start()
-        else:
-            self._begin_update_download(url, dest, None)
+        self._pending_update_url = url
+        self._pending_update_dest = dest
+        worker = ManifestFetchWorker(release, APP_VERSION)
+        self._manifest_fetcher = worker
+        worker.finished_manifest.connect(self._on_manifest_fetched)
+        worker.start()
 
-    def _on_digest_fetched(self, url: str, digest: str) -> None:
-        fetcher = self._digest_fetcher
-        self._digest_fetcher = None
+    def _on_manifest_fetched(
+        self, ok: bool, message: str, manifest: object
+    ) -> None:
+        fetcher = self._manifest_fetcher
+        self._manifest_fetcher = None
         if fetcher is not None:
-            self._retired_workers.append(fetcher)
+            self._retire(fetcher)
+        if not ok or not isinstance(manifest, UpdateManifest):
+            self._completion(
+                self,
+                kind="error",
+                title="Update verification failed",
+                message=(
+                    (message or "The update manifest could not be verified.")
+                    + "\n\nThe update was not downloaded."
+                ),
+                buttons=[("Close", "primary", "close")],
+            )
+            return
         self._begin_update_download(
             self._pending_update_url,
             self._pending_update_dest,
-            digest or None,
+            manifest,
         )
 
     def _begin_update_download(
-        self, url: str, dest: str, digest: str | None
+        self,
+        url: str,
+        dest: str,
+        manifest: UpdateManifest,
     ) -> None:
         if self._update_downloader is not None:
             return
-        worker = UpdateDownloadWorker(url, dest, digest)
+        worker = UpdateDownloadWorker(
+            url, dest, manifest.sha256, expected_size=manifest.length
+        )
         self._update_downloader = worker
         self._pending_update_path = dest
-        # T5: only claim verification when a digest actually exists - the
-        # release may ship no flint.exe.sha256 asset, or the sidecar fetch
-        # may have failed, and download_and_verify skips the comparison for
-        # expected_sha256=None while still returning ok=True for a complete
-        # stream (a short stream is still rejected on its Content-Length).
-        self._pending_update_verified = digest is not None
+        self._pending_update_manifest = manifest
+        # The digest and length came from a signature-verified manifest, so
+        # this download is authenticated (unlike the old sidecar-only flow).
+        self._pending_update_verified = True
         worker.progress.connect(self._on_update_download_progress)
         worker.finished_download.connect(
             lambda ok, res, w=worker: self._on_update_download_done(ok, res, w)
@@ -5050,16 +5151,32 @@ class MainWindow(QMainWindow):
             return
         self._progress.set_done()
         self._progress.set_title("Update ready")
+        manifest = getattr(self, "_pending_update_manifest", None)
+        if manifest is not None:
+            try:
+                # Defence in depth: the worker already checked these values,
+                # but the file is re-verified against the signed manifest
+                # before the user is told it is safe to run.
+                verify_artifact(self._pending_update_path, manifest)
+            except UpdateManifestError as exc:
+                self._progress.set_error(str(exc))
+                self._completion(
+                    self,
+                    kind="error",
+                    title="Update verification failed",
+                    message=f"{exc}\n\nDo not run the downloaded file.",
+                    buttons=[("Close", "primary", "close")],
+                )
+                return
         if getattr(self, "_pending_update_verified", False):
             verified = (
-                "The new Flint was downloaded and its SHA-256 verified."
+                "The new Flint was downloaded and verified against the "
+                "signed release manifest."
             )
         else:
-            # T5: never claim verification that did not happen.
             verified = (
-                "The new Flint was downloaded. No release checksum was "
-                "published for it, so the file was not verified - compare "
-                "it against the release page before running it."
+                "The new Flint was downloaded but could NOT be verified - "
+                "do not run it."
             )
         choice = self._completion(
             self,
@@ -5277,22 +5394,33 @@ class MainWindow(QMainWindow):
         self._queue_sidecar_step(index, selected)
 
     @staticmethod
-    def _file_stamp(path: str) -> tuple[int, int] | None:
-        """``(mtime_ns, size)`` for cache freshness, or None if unreadable."""
-        try:
-            stat = os.stat(path)
-        except OSError:
-            return None
-        return stat.st_mtime_ns, stat.st_size
+    def _file_stamp(path: str) -> tuple[int, int, int, int] | None:
+        """``(dev, inode, mtime_ns, size)`` for cache freshness, or None."""
+        return file_stamp(path)
 
-    def _remember_digest(self, path: str, digest: str) -> None:
-        """Cache a digest together with the file state it was computed on."""
+    def _remember_digest(
+        self,
+        path: str,
+        digest: str,
+        stamp: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        """Cache a digest together with the file state it describes.
+
+        ``stamp`` is the file state observed when hashing *started*.  If the
+        file changed in the meantime the digest is dropped instead of cached:
+        storing it against the new state would make a stale digest look
+        fresh forever.
+        """
+        current = self._file_stamp(path)
+        if stamp is not None and current != stamp:
+            self._iso_sha256_cache.pop(path, None)
+            self._iso_sha256_meta.pop(path, None)
+            return
         self._iso_sha256_cache[path] = digest
-        stamp = self._file_stamp(path)
-        if stamp is None:
+        if current is None:
             self._iso_sha256_meta.pop(path, None)
         else:
-            self._iso_sha256_meta[path] = stamp
+            self._iso_sha256_meta[path] = current
 
     def _fresh_digest(self, path: str) -> str | None:
         """The cached digest only while the image is unchanged.
@@ -5387,10 +5515,7 @@ class MainWindow(QMainWindow):
         self._queue_hash_drive = None
         self._queue_hash_stamp = None
         if worker.isInterruptionRequested():
-            if self._fleet_busy:
-                self._disarm_fleet("Fleet mode stopped")
-            else:
-                self._fail_queue("cancelled")
+            self._cancel_queue_operation()
             return
         if not (self._queue_active or self._fleet_busy):
             return
@@ -5405,7 +5530,7 @@ class MainWindow(QMainWindow):
                 "validated \u2014 re-add it"
             )
             return
-        self._remember_digest(path, digest)
+        self._remember_digest(path, digest, stamp=stamp)
         self._start_queue_sidecar_check(index, selected, path, digest)
 
     def _start_queue_sidecar_check(
@@ -5439,6 +5564,9 @@ class MainWindow(QMainWindow):
         if not self._queue_sidecar_image or image != self._queue_sidecar_image:
             return
         self._queue_sidecar_image = ""
+        if status == "cancelled":
+            self._cancel_queue_operation()
+            return
         if status in ("error", "mismatch", "pending"):
             if self._fleet_busy:
                 self._disarm_fleet(f"checksum problem on {image}")
@@ -5448,6 +5576,35 @@ class MainWindow(QMainWindow):
         self._continue_queue_item(
             self._queue_sidecar_index, self._queue_sidecar_drive
         )
+
+    def _cancel_queue_operation(self) -> None:
+        """Return to idle after a cancel during the pre-write queue phase.
+
+        Cancelling while the image is hashed or its sidecar read used to
+        leave ``_queue_active`` set with no worker left to advance it, so
+        the whole window stayed busy until restart.  Clears the in-flight
+        markers first: a late worker completion is then ignored instead of
+        starting a write after the cancel.
+        """
+        self._queue_sidecar_image = ""
+        self._queue_hash_image = ""
+        self._queue_hash_drive = None
+        self._queue_hash_stamp = None
+        if self._fleet_busy:
+            self._disarm_fleet("Fleet mode stopped")
+            return
+        if not self._queue_active:
+            return
+        self._queue_active = False
+        self._writing = False
+        self._poller.resume()
+        self._set_controls_enabled(True)
+        self._cancel_btn.setEnabled(False)
+        self._set_taskbar_progress(None)
+        self._progress.set_warning(
+            "Queue cancelled \u2014 no further images were written."
+        )
+        self._update_controls_state()
 
     def _continue_queue_item(
         self, index: int, selected: dict[str, Any] | None

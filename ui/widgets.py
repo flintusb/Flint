@@ -55,6 +55,25 @@ from ui.chamfer import ChamferPanel
 logger = logging.getLogger("flint")
 
 
+def file_stamp(path: str) -> tuple[int, int, int, int] | None:
+    """Stable change stamp for a file: ``(dev, inode, mtime_ns, size)``.
+
+    The inode/file index is what catches a replacement that preserves both
+    the size and the timestamp; mtime+size alone cannot.  Returns None when
+    the file cannot be stat'ed.
+    """
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (
+        int(getattr(stat, "st_dev", 0)),
+        int(getattr(stat, "st_ino", 0)),
+        stat.st_mtime_ns,
+        stat.st_size,
+    )
+
+
 def _windows_uses_dark_mode() -> bool:
     """Return True when Windows is configured for dark app mode."""
     try:
@@ -409,8 +428,12 @@ class SidecarCheckWorker(QThread):
         except Exception:
             logger.exception("SidecarCheckWorker.run failed")
             status, detail = "error", ""
-        if not self.isInterruptionRequested():
-            self.checked.emit(self._image, status, detail)
+        if self.isInterruptionRequested():
+            # A cancelled check must still complete the state machine:
+            # suppressing the signal left the queue active forever.
+            self.checked.emit(self._image, "cancelled", "")
+            return
+        self.checked.emit(self._image, status, detail)
 
     def cancel(self) -> None:
         self.requestInterruption()
@@ -461,6 +484,7 @@ class IsoDropZone(QFrame):
         self._decompress_worker: DecompressWorker | None = None
         self._digest: str | None = None
         self._hash_finished = False
+        self._hash_stamp: tuple[int, int, int, int] | None = None
         self._archive_pending = False
         self._archive_failed = False
         self._compressed_source = False
@@ -767,6 +791,7 @@ class IsoDropZone(QFrame):
         self._retire_decompress_worker()
         self._digest = None
         self._hash_finished = False
+        self._hash_stamp = None
         self._archive_pending = False
         self._archive_failed = False
         self._compressed_source = False
@@ -808,6 +833,7 @@ class IsoDropZone(QFrame):
         self._prune_retired_workers()
         self._digest = None
         self._hash_finished = False
+        self._hash_stamp = None
         self._archive_pending = False
         self._archive_failed = False
         self._cleanup_decompressed()
@@ -901,6 +927,9 @@ class IsoDropZone(QFrame):
             return ""
 
     def _start_hash_and_analyze(self, hash_path: str, size: str) -> None:
+        # Stamped before hashing: the window only caches the digest if the
+        # file is byte-identical afterwards (see _on_iso_hash_ready).
+        self._hash_stamp = file_stamp(hash_path)
         worker = IsoWorker(hash_path)
         self._worker = worker
         worker.hash_done.connect(self._on_hash_done)
@@ -1045,6 +1074,11 @@ class IsoDropZone(QFrame):
     def path(self) -> str | None:
         """The image that will be hashed, detected and flashed."""
         return self._decompressed_path or self._path
+
+    @property
+    def hash_stamp(self) -> tuple[int, int, int, int] | None:
+        """File stamp captured when the current hash started, if any."""
+        return self._hash_stamp
 
     @property
     def source_path(self) -> str | None:

@@ -15,6 +15,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <windows.h>
+#include <stdint.h>
 #include <string.h>
 
 /* Alignment granularity used with FILE_FLAG_NO_BUFFERING (typical sector). */
@@ -31,13 +32,16 @@ py_native_write(PyObject *self, PyObject *args, PyObject *kwargs)
     wchar_t *device_path = NULL;
     unsigned long long chunk_size = WRITER_DEFAULT_CHUNK;
     PyObject *progress = Py_None;
-    static char *kwlist[] = {"path", "device_path", "chunk_size", "progress", NULL};
+    unsigned long long provided_handle = 0;
+    static char *kwlist[] = {"path", "device_path", "chunk_size", "progress",
+                             "device_handle", NULL};
     HANDLE in_handle = INVALID_HANDLE_VALUE;
     HANDLE out_handle = INVALID_HANDLE_VALUE;
     LPVOID buffer = NULL;
     unsigned long long total = 0;
     unsigned long long done = 0;
     int is_device = 0;
+    int owns_out = 1;
     int ok = 0;
     DWORD saved_err = 0;
 
@@ -47,8 +51,9 @@ py_native_write(PyObject *self, PyObject *args, PyObject *kwargs)
      * characters outside the ANSI code page; the "s" format plus CreateFileA
      * mis-resolves those, so both are converted to UTF-16 for the W APIs. */
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "UU|KO", kwlist,
-            &path_obj, &device_path_obj, &chunk_size, &progress))
+            args, kwargs, "UU|KOK", kwlist,
+            &path_obj, &device_path_obj, &chunk_size, &progress,
+            &provided_handle))
         return NULL;
 
     path = PyUnicode_AsWideCharString(path_obj, NULL);
@@ -73,16 +78,26 @@ py_native_write(PyObject *self, PyObject *args, PyObject *kwargs)
         goto fail;
 
     /* Raw device handles are sector aligned; regular files are created (or
-     * reopened and truncated) and trimmed back after the padded final chunk. */
+     * reopened and truncated) and trimmed back after the padded final chunk.
+     *
+     * device_handle: an already-open, identity-validated write handle owned
+     * by the caller. When provided it is used as-is (never reopened, never
+     * closed here), closing the drive-swap window between validation and
+     * I/O. The caller is then responsible for the final file length. */
     is_device = (_wcsnicmp(device_path, L"\\\\.\\", 4) == 0);
-    out_handle = CreateFileW(device_path, GENERIC_WRITE, 0, NULL,
-                             is_device ? OPEN_EXISTING : OPEN_ALWAYS,
-                             FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
-                             NULL);
-    if (out_handle == INVALID_HANDLE_VALUE)
-        goto fail;
+    if (provided_handle != 0) {
+        out_handle = (HANDLE)(uintptr_t)provided_handle;
+        owns_out = 0;
+    } else {
+        out_handle = CreateFileW(device_path, GENERIC_WRITE, 0, NULL,
+                                 is_device ? OPEN_EXISTING : OPEN_ALWAYS,
+                                 FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+                                 NULL);
+        if (out_handle == INVALID_HANDLE_VALUE)
+            goto fail;
+    }
 
-    if (!is_device) {
+    if (!is_device && owns_out) {
         LARGE_INTEGER zero;
         zero.QuadPart = 0;
         if (!SetFilePointerEx(out_handle, zero, NULL, FILE_BEGIN) ||
@@ -252,7 +267,7 @@ py_native_write(PyObject *self, PyObject *args, PyObject *kwargs)
 cleanup:
     if (buffer != NULL)
         VirtualFree(buffer, 0, MEM_RELEASE);
-    if (out_handle != INVALID_HANDLE_VALUE)
+    if (owns_out && out_handle != INVALID_HANDLE_VALUE)
         CloseHandle(out_handle);
     if (in_handle != INVALID_HANDLE_VALUE)
         CloseHandle(in_handle);
@@ -281,10 +296,12 @@ static PyMethodDef native_writer_methods[] = {
     {"native_write",
      (PyCFunction)(void (*)(void))py_native_write,
      METH_VARARGS | METH_KEYWORDS,
-     "native_write(path, device_path, chunk_size=8388608, progress=None)\n"
+     "native_write(path, device_path, chunk_size=8388608, progress=None, device_handle=None)\n"
      "Copy ``path`` onto ``device_path`` in aligned ``chunk_size`` buffers.\n"
      "The destination is opened with FILE_FLAG_NO_BUFFERING and the buffer\n"
      "is sector aligned; chunk sizes are rounded to multiples of 4096 bytes.\n"
+     "When ``device_handle`` is given it is an already-open, validated write\n"
+     "handle owned by the caller: it is neither reopened nor closed here.\n"
      "Returns the number of bytes written. ``progress`` is an optional\n"
      "callable invoked as ``progress(bytes_done, bytes_total)`` after every\n"
      "chunk; raising from it aborts the write."},
@@ -302,5 +319,14 @@ static struct PyModuleDef native_writer_module = {
 PyMODINIT_FUNC
 PyInit__native_writer(void)
 {
-    return PyModule_Create(&native_writer_module);
+    PyObject *module = PyModule_Create(&native_writer_module);
+    if (module == NULL)
+        return NULL;
+    /* Feature marker: callers can hand over an already-validated device
+     * handle instead of letting the extension reopen the path. */
+    if (PyModule_AddIntConstant(module, "HANDLE_API", 1) < 0) {
+        Py_DECREF(module);
+        return NULL;
+    }
+    return module;
 }

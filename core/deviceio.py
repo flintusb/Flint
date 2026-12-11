@@ -8,6 +8,7 @@ and bootcheck modules.
 import ctypes
 import time
 from collections.abc import Callable
+from ctypes import wintypes
 from typing import Any
 
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -100,6 +101,59 @@ _K32 = _configure_kernel32()
 
 def kernel32() -> Any:
     return _K32
+
+
+_SHELL32: Any = None
+_USER32: Any = None
+
+
+def shell32() -> Any:
+    """Configured shell32: correct HINSTANCE/B0OL types for every call.
+
+    Without ``restype``, ``ShellExecuteW``'s HINSTANCE was truncated to a
+    signed C int, so a successful launch could look like an error (<= 32).
+    Configured once, like kernel32().
+    """
+    global _SHELL32
+    if _SHELL32 is None:
+        s = ctypes.windll.shell32
+        s.IsUserAnAdmin.argtypes = []
+        s.IsUserAnAdmin.restype = wintypes.BOOL
+        s.ShellExecuteW.argtypes = [
+            wintypes.HWND,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            ctypes.c_int,
+        ]
+        s.ShellExecuteW.restype = wintypes.HINSTANCE
+        _SHELL32 = s
+    return _SHELL32
+
+
+def user32() -> Any:
+    """Configured user32 for the HWND calls the UI makes directly."""
+    global _USER32
+    if _USER32 is None:
+        u = ctypes.windll.user32
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
+        u.IsWindowVisible.restype = wintypes.BOOL
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.ShowWindow.restype = wintypes.BOOL
+        u.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.ShowWindowAsync.restype = wintypes.BOOL
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SetForegroundWindow.restype = wintypes.BOOL
+        u.MessageBoxW.argtypes = [
+            wintypes.HWND,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+        ]
+        u.MessageBoxW.restype = ctypes.c_int
+        _USER32 = u
+    return _USER32
 
 
 def open_drive(path: str, *, write: bool, flags: int = 0, exclusive: bool = False) -> Any:
