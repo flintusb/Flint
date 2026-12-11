@@ -101,7 +101,8 @@ walkthrough is on the [comparison page](https://flintweb.vercel.app/compare).
 - The in-app updater only offers a release whose update manifest is signed by
   a pinned Flint release key, and verifies the executable's length and SHA-256
   against that manifest. A release without a signed manifest is never
-  downloaded automatically.
+  downloaded automatically. See [`docs/UPDATE_SIGNING.md`](docs/UPDATE_SIGNING.md)
+  for the key and release configuration.
 - Double-click it to open the desktop app. Run it from a terminal instead and
   a bare `flint.exe` prints the CLI command overview; `flint.exe launch` opens
   the app explicitly.

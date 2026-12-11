@@ -1,0 +1,138 @@
+# Update signing
+
+Flint's in-app updater downloads a new `flint.exe` and asks you to run it.
+A checksum from the same server as the executable proves nothing if that
+server is compromised, so an update is only offered when the release
+publishes a manifest signed by a pinned Flint release key, and the
+downloaded executable matches the length and SHA-256 in that signed
+manifest.
+
+The verification code is `core/update_manifest.py`; the pinned public keys
+are in `core/update_keys.py`. The client contains **public keys only**.
+
+## Manifest format
+
+`flint-update.json` is canonical JSON (sorted keys, no whitespace):
+
+```json
+{"alg":"rsa-sha256","asset":"flint.exe","key_id":"flint-release-1","length":43181035,"sha256":"<64 hex>","tag":"v2.1.8"}
+```
+
+`flint-update.json.sig` contains the base64 RSA PKCS#1 v1.5 SHA-256
+signature of those exact bytes. Verification also refuses:
+
+- an unknown `key_id` or unsupported `alg`,
+- a manifest whose `tag` does not match the release that was checked,
+- a version that is not strictly newer than the running one (rollback),
+- an executable whose length or digest differs from the manifest.
+
+With no key configured, every update is refused (fail closed).
+
+## 1. Create a production key pair (offline)
+
+Run this on an offline, trusted Windows machine. It uses the .NET RSA
+implementation (a cryptographically secure RNG), never Flint code.
+
+```powershell
+# 3072-bit RSA. Keep the resulting file offline; never put it in the repo.
+$rsa = [System.Security.Cryptography.RSA]::Create(3072)
+$p = $rsa.ExportParameters($true)
+function Hex([byte[]]$bytes) { ($bytes | ForEach-Object { $_.ToString('x2') }) -join '' }
+@(
+  "n=0x$(Hex $p.Modulus)",
+  "e=0x$(Hex $p.Exponent)",
+  "d=0x$(Hex $p.D)"
+) | Set-Content -Path "$env:USERPROFILE\flint-update-signing.key" -Encoding ascii
+$rsa.Dispose()
+```
+
+Back the file up in a password manager or HSM-backed vault. Never commit
+it, never paste it into an issue, chat or log, and never place it in the
+repository or the PyInstaller bundle.
+
+## 2. Configure the public key
+
+The signing key's public half must be added to `core/update_keys.py` in a
+release commit:
+
+```powershell
+python scripts/update_signing.py public `
+  --key-file "$env:USERPROFILE\flint-update-signing.key" `
+  --key-id flint-release-1
+```
+
+Paste the printed entry into `UPDATE_PUBLIC_KEYS`. This prints only the
+modulus and exponent. Until this is done, the updater refuses every update.
+
+## 3. GitHub repository settings
+
+**Secrets** (Settings -> Secrets and variables -> Actions -> Secrets):
+
+| Name | Value |
+|---|---|
+| `FLINT_UPDATE_SIGNING_KEY` | the complete contents of the key file (`n=...`, `e=...`, `d=...`) |
+| `FLINT_UPDATE_KEY_ID` | the key id, e.g. `flint-release-1` |
+
+The existing code-signing secrets (`WINDOWS_SIGNING_PFX`,
+`WINDOWS_SIGNING_PASSWORD`) are separate and sign the executable itself.
+
+**Recommended hardening:** create an environment named `update-signing`
+with required reviewers and move the two secrets into it as environment
+secrets. The protected environment then gates any job that references it,
+so a compromised workflow cannot read the key without approval.
+
+**Do not** add the key as a repository *variable*, in `env:` at workflow
+level, or in any file. The release workflow writes it to a runner-temp file,
+uses it, and deletes it in a `finally` block; it is never echoed.
+
+## 4. Release workflow
+
+`.github/workflows/publish.yml`, on a `v*` tag push:
+
+1. Builds and (optionally) Authenticode-signs `dist/flint.exe`.
+2. Computes the exe SHA-256.
+3. If `FLINT_UPDATE_SIGNING_KEY` and `FLINT_UPDATE_KEY_ID` are set:
+   `scripts/update_signing.py release` writes `dist/flint-update.json` and
+   `dist/flint-update.json.sig`.
+4. The GitHub Release job attaches those two files when they exist. Without
+   the secrets the release is still created, but without a manifest, so the
+   in-app updater refuses it (manual download still works).
+
+## 5. Key rotation and revocation
+
+- **Rotation:** create a new key pair, add its `key_id` to
+  `UPDATE_PUBLIC_KEYS` in a release, and sign manifests with the new key.
+  Keep the old key in the registry while older signed manifests may exist.
+- **Revocation:** remove the compromised `key_id` from
+  `UPDATE_PUBLIC_KEYS` in a new release. Updates signed by it are then
+  refused, including updates to versions between the compromise and the
+  revocation release.
+- Algorithm agility is provided by the manifest's `alg` field; only
+  `rsa-sha256` is accepted today.
+
+## 6. Test signing workflow
+
+`.github/workflows/test-signing.yml` runs on demand and on relevant pull
+requests. It generates an **ephemeral** 1024-bit test key in the runner with
+.NET, signs a dummy manifest, verifies it, proves a tampered manifest is
+rejected, and deletes the key. It never publishes anything and never uses a
+production key.
+
+Local equivalent:
+
+```powershell
+python scripts/update_signing.py release `
+  --exe dist\flint.exe --tag v99.0.0 --key-id test-only `
+  --key-file C:\path\to\ephemeral-test.key --out-dir dist
+```
+
+## 7. What remains for production
+
+- Generate and store the production key (step 1) - not done in this repository.
+- Add its public key to `core/update_keys.py` (step 2) - registry is empty today.
+- Set the two GitHub secrets (step 3).
+- Run a real tag release to publish the signed manifest assets.
+- Optionally Authenticode-sign `flint.exe` as well.
+
+Until all of these exist, the updater is correctly non-functional and
+fails closed.

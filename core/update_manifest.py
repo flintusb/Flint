@@ -33,17 +33,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from core.update_keys import UPDATE_PUBLIC_KEYS
+
 SUPPORTED_ALGORITHMS = frozenset({"rsa-sha256"})
 UPDATE_ASSET_NAME = "flint.exe"
 MANIFEST_ASSET_NAME = "flint-update.json"
 SIGNATURE_ASSET_NAME = "flint-update.json.sig"
 
-#: Pinned release public keys: ``key_id -> (modulus, exponent)``.
-#: Deliberately empty until release signing infrastructure is provisioned.
-UPDATE_PUBLIC_KEYS: dict[str, tuple[int, int]] = {}
-
 #: DER prefix of DigestInfo(sha256) for PKCS#1 v1.5 signature blocks.
-_SHA256_DIGEST_INFO = bytes.fromhex(
+SHA256_DIGEST_INFO = bytes.fromhex(
     "3031300d060960864801650304020105000420"
 )
 
@@ -163,7 +161,7 @@ def rsa_pkcs1v15_sha256_verify(
     if value >= modulus:
         return False
     encoded = pow(value, exponent, modulus).to_bytes(size, "big")
-    digest_info = _SHA256_DIGEST_INFO + hashlib.sha256(message).digest()
+    digest_info = SHA256_DIGEST_INFO + hashlib.sha256(message).digest()
     if size < len(digest_info) + 11:
         return False
     expected = (
@@ -227,7 +225,7 @@ def authorize_update(
                 f"the signed manifest is for {manifest.tag}, not the "
                 f"release that was checked ({expected_tag})"
             )
-    from core.updates import compare_version
+    from core.version import compare_version
 
     if compare_version(current_version, manifest.version) != -1:
         raise UpdateManifestError(

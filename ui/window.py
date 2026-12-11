@@ -82,8 +82,8 @@ from core.history import (
 from core.identity import DriveIdentity, matches_drive
 from core.log import apply_log_level
 from core.paths import APP_DIR
+from core.update_keys import UPDATE_PUBLIC_KEYS
 from core.update_manifest import (
-    UPDATE_PUBLIC_KEYS,
     UpdateManifest,
     UpdateManifestError,
     verify_artifact,

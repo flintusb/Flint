@@ -11,7 +11,6 @@ is hosted.
 """
 
 import hashlib
-import itertools
 import json
 import os
 import time
@@ -32,9 +31,15 @@ from core.update_manifest import (
     authorize_update,
 )
 from core.version import APP_VERSION
+from core.version import compare_version as _compare_version
 
 _DEFAULT_URL = "https://api.github.com/repos/flintusb/Flint/releases/latest"
 _UA = f"Flint/{APP_VERSION} (update-check)"
+
+
+def compare_version(current: str, latest: str) -> int:
+    """Compatibility re-export; the implementation lives in core.version."""
+    return _compare_version(current, latest)
 
 
 def resolve_url() -> str:
@@ -74,36 +79,6 @@ def release_executable(release: dict[str, Any]) -> dict[str, Any] | None:
         if asset.get("name") == "flint.exe":
             return dict(asset) if isinstance(asset, dict) else None
     return None
-
-
-def compare_version(current: str, latest: str) -> int:
-    """Version comparison: -1 (newer), 0 (same), 1 (older).
-
-    Strips a leading ``v`` and compares numeric dot segments only;
-    ``1.0.1rc1`` compares as ``1.0.1``.
-    """
-
-    def _segments(version: str) -> tuple[int, ...]:
-        cleaned = version.strip().lstrip("vV")
-        parts: list[int] = []
-        for raw in cleaned.split("."):
-            digits = "".join(itertools.takewhile(str.isdigit, raw))
-            parts.append(int(digits) if digits else 0)
-        return tuple(parts)
-
-    current_segments = _segments(current)
-    latest_segments = _segments(latest)
-    # Zero-pad to the same width first: comparing (2, 1) with (2, 1, 0) is
-    # a tuple-length comparison, which made "2.1" look *older* than
-    # "2.1.0" and offered an update for the version already installed.
-    width = max(len(current_segments), len(latest_segments))
-    current_segments += (0,) * (width - len(current_segments))
-    latest_segments += (0,) * (width - len(latest_segments))
-    if latest_segments > current_segments:
-        return -1
-    if latest_segments < current_segments:
-        return 1
-    return 0
 
 
 def download_and_verify(

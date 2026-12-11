@@ -114,6 +114,33 @@ jobs:
           "sha256=$hash" >> "$env:GITHUB_OUTPUT"
           Get-Content dist\flint.exe.sha256
 
+      - name: Sign update manifest
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          FLINT_UPDATE_SIGNING_KEY: ${{ secrets.FLINT_UPDATE_SIGNING_KEY }}
+          FLINT_UPDATE_KEY_ID: ${{ secrets.FLINT_UPDATE_KEY_ID }}
+        run: |
+          if (-not $env:FLINT_UPDATE_SIGNING_KEY -or -not $env:FLINT_UPDATE_KEY_ID) {
+            Write-Host "::warning::Update manifest signing skipped - set FLINT_UPDATE_SIGNING_KEY and FLINT_UPDATE_KEY_ID to publish a signed update manifest."
+            exit 0
+          }
+          # The key is written to a runner-temp file, used, and deleted.
+          # It is never printed and never included in an artifact.
+          $key = Join-Path $env:RUNNER_TEMP 'flint-update-signing.key'
+          try {
+            Set-Content -Path $key -Value $env:FLINT_UPDATE_SIGNING_KEY -NoNewline
+            python scripts/update_signing.py release `
+              --exe dist/flint.exe `
+              --tag $env:GITHUB_REF_NAME `
+              --key-id $env:FLINT_UPDATE_KEY_ID `
+              --key-file $key `
+              --out-dir dist
+            if ($LASTEXITCODE -ne 0) { throw 'update manifest signing failed' }
+          } finally {
+            Remove-Item $key -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Smoke test built executable
         shell: pwsh
         run: |
@@ -228,6 +255,13 @@ jobs:
         id: version
         run: echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
 
+      - name: Detect signed update manifest
+        id: manifest
+        shell: pwsh
+        run: |
+          $exists = (Test-Path dist/flint-update.json) -and (Test-Path dist/flint-update.json.sig)
+          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2.2.1
         env:
@@ -238,25 +272,42 @@ jobs:
           body: |
             ## Install
 
-            **exe** — download `flint.exe` from assets below. Portable, no installation required.
+            **exe** - download `flint.exe` from assets below. Portable, no installation required.
 
             **pip** (Windows, Python 3.10+):
             ```
             pip install flint-usb
             ```
 
-            No SmartScreen warning — pip generates the launcher locally.
+            No SmartScreen warning - pip generates the launcher locally.
 
             ## SHA-256
 
             ```
             ${{ needs.build-exe.outputs.sha256 || 'see flint.exe.sha256 asset' }}
             ```
+
+            ## In-app update
+
+            The in-app updater only accepts a release whose `flint-update.json`
+            manifest is signed by a pinned Flint release key. Releases without
+            the signed manifest can still be installed manually.
           files: |
             dist/flint.exe
             dist/flint.exe.sha256
           draft: false
           prerelease: false
+
+      - name: Attach signed update manifest
+        if: steps.manifest.outputs.exists == 'true'
+        uses: softprops/action-gh-release@v2.2.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          files: |
+            dist/flint-update.json
+            dist/flint-update.json.sig
 
   publish-pypi:
     name: PyPI

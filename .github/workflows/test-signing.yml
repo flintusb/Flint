@@ -1,0 +1,89 @@
+name: Test update signing
+
+# End-to-end exercise of scripts/update_signing.py with an ephemeral test key.
+# It never publishes a release, uploads an artifact, or uses production keys.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "core/update_manifest.py"
+      - "core/update_keys.py"
+      - "core/version.py"
+      - "scripts/update_signing.py"
+      - ".github/workflows/test-signing.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  sign-and-verify:
+    name: Sign and verify a test manifest
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Generate an ephemeral test key
+        shell: pwsh
+        run: |
+          # TEST KEY ONLY: generated fresh for this run and deleted below.
+          # It is never committed and never trusted by the application.
+          $rsa = [System.Security.Cryptography.RSA]::Create(1024)
+          $p = $rsa.ExportParameters($true)
+          function Hex([byte[]]$bytes) {
+            ($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
+          }
+          $path = Join-Path $env:RUNNER_TEMP 'flint-test-signing.key'
+          @(
+            "n=0x$(Hex $p.Modulus)",
+            "e=0x$(Hex $p.Exponent)",
+            "d=0x$(Hex $p.D)"
+          ) | Set-Content -Path $path -Encoding ascii
+          "FLINT_TEST_SIGNING_KEY=$path" >> $env:GITHUB_ENV
+
+      - name: Build, sign and verify a test manifest
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'signing-test'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $exe = Join-Path $dir 'flint.exe'
+          [IO.File]::WriteAllBytes(
+            $exe, [Text.Encoding]::UTF8.GetBytes('test artifact - not an executable')
+          )
+          python scripts/update_signing.py release `
+            --exe $exe --tag v99.0.0 --key-id test-only `
+            --key-file $env:FLINT_TEST_SIGNING_KEY --out-dir $dir
+          if ($LASTEXITCODE -ne 0) { throw 'signing failed' }
+
+          python scripts/update_signing.py verify `
+            --manifest (Join-Path $dir 'flint-update.json') `
+            --signature (Join-Path $dir 'flint-update.json.sig') `
+            --key-file $env:FLINT_TEST_SIGNING_KEY --key-id test-only `
+            --current-version 1.0.0 --tag v99.0.0 --exe $exe
+          if ($LASTEXITCODE -ne 0) { throw 'verification failed' }
+
+          # A tampered manifest must be rejected.
+          $manifest = Join-Path $dir 'flint-update.json'
+          (Get-Content $manifest -Raw).Replace(
+            '"tag":"v99.0.0"', '"tag":"v99.0.1"'
+          ) | Set-Content $manifest -NoNewline
+          python scripts/update_signing.py verify `
+            --manifest $manifest `
+            --signature (Join-Path $dir 'flint-update.json.sig') `
+            --key-file $env:FLINT_TEST_SIGNING_KEY --key-id test-only `
+            --current-version 1.0.0
+          if ($LASTEXITCODE -eq 0) { throw 'tampered manifest was accepted' }
+
+      - name: Remove the test key and artifacts
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:FLINT_TEST_SIGNING_KEY) {
+            Remove-Item $env:FLINT_TEST_SIGNING_KEY -Force -ErrorAction SilentlyContinue
+          }
+          Remove-Item (Join-Path $env:RUNNER_TEMP 'signing-test') `
+            -Recurse -Force -ErrorAction SilentlyContinue
