@@ -869,10 +869,12 @@ def ensure_elevated(argv: list[str]) -> int | None:
     else:
         exe = sys.executable
         args_list = argv
-    # Build PowerShell-compatible argument list: quote each arg individually
-    # instead of using cmd-style list2cmdline (which uses double-quotes
-    # incompatible with PowerShell -ArgumentList).
-    ps_args = " ".join(_ps_quote(arg) for arg in args_list)
+    # Build the child's command line with the Windows (MSVCRT) quoting rules
+    # and hand it to Start-Process as ONE verbatim string. Wrapping every
+    # argument in PowerShell single quotes used to pass the quote characters
+    # through to the child, where only double quotes are special: `flint
+    # flash` arrived as `"'flash'"` and paths with spaces split apart.
+    ps_args = subprocess.list2cmdline([str(arg) for arg in args_list])
     tmp = tempfile.mkdtemp(prefix="flint-elev-")
     out_file = os.path.join(tmp, "stdout.txt")
     err_file = os.path.join(tmp, "stderr.txt")
@@ -1136,6 +1138,13 @@ def _check_fake_drive(drive: dict[str, Any], assume_yes: bool) -> int | None:
 
 def _serial_of(drive: dict[str, Any]) -> str:
     return drive.get("serial") or drive.get("name") or ""
+
+
+def _identity_of(drive: dict[str, Any]) -> Any:
+    """Confirmed target identity passed to the raw-device workers."""
+    from core.identity import DriveIdentity
+
+    return DriveIdentity.from_drive(drive)
 
 
 def _drive_letters(drive: dict[str, Any]) -> list[str]:
@@ -1823,6 +1832,7 @@ def _cmd_flash(opts: dict[str, object]) -> int:
             target_fingerprint=str(
                 drive.get("serial") or drive.get("physical_path")
             ),
+            target_identity=_identity_of(drive),
             manifest_path=manifest_path,
             origin_path=origin_path,
             origin_size=origin_size,
@@ -1960,7 +1970,12 @@ def _cmd_wipe(opts: dict[str, object]) -> int:
     letters = drive.get("letters") or (
         [drive["letter"]] if drive.get("letter") else []
     )
-    worker = WipeWorker(drive["physical_path"], letters, method=method)
+    worker = WipeWorker(
+        drive["physical_path"],
+        letters,
+        method=method,
+        target_identity=_identity_of(drive),
+    )
     ok, message = _run_worker(worker)
     if not ok:
         return _result(
@@ -2014,7 +2029,12 @@ def _cmd_backup(opts: dict[str, object]) -> int:
     letters = drive.get("letters") or (
         [drive["letter"]] if drive.get("letter") else []
     )
-    worker = BackupWorker(drive["physical_path"], out, letters=letters)
+    worker = BackupWorker(
+        drive["physical_path"],
+        out,
+        letters=letters,
+        source_identity=_identity_of(drive),
+    )
     ok, message = _run_worker(worker)
     from core.history import append_audited_history
 
@@ -2085,6 +2105,7 @@ def _cmd_clone(opts: dict[str, object]) -> int:
         target["physical_path"],
         source_letters=source.get("letters") or [],
         target_letters=target.get("letters") or [],
+        target_identity=_identity_of(target),
     )
     ok, message = _run_worker(worker)
     from core.history import append_audited_history
@@ -2248,6 +2269,7 @@ def _cmd_queue(opts: dict[str, object]) -> int:
                 write_mode=write_mode,
                 verify_after_write=verify,
                 bypass_tpm=bypass_tpm,
+                target_identity=_identity_of(drive),
             )
             started = time.monotonic()
             ok, message = _run_worker(worker)
@@ -2505,6 +2527,7 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                                         job.manifest_path if position == 0 else ""
                                     ),
                                     cancel_event=job.cancel_event,
+                                    target_identity=_identity_of(drive),
                                 )
                                 started = time.monotonic()
                                 ok, message = _run_worker(worker)
@@ -2590,6 +2613,7 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                         write_mode=write_mode,
                         verify_after_write=verify,
                         bypass_tpm=bool(opts.get("bypass-tpm")),
+                        target_identity=_identity_of(drive),
                     )
                     started = time.monotonic()
                     ok, message = _run_worker(worker)
@@ -2795,6 +2819,7 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                     origin_path=origin_path,
                     origin_size=origin_size,
                     origin_sha256=origin_sha256,
+                    target_identity=_identity_of(drive),
                 )
                 manifest.state = "writing"
                 manifest.error = None
@@ -2969,6 +2994,7 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                 target_fingerprint=job.manifest.target_fingerprint,
                 manifest_path=job.manifest_path,
                 cancel_event=job.cancel_event,
+                target_identity=_identity_of(drive),
             )
             started = time.monotonic()
             ok, message = _run_worker(worker)

@@ -27,6 +27,7 @@ from core.deviceio import (
     unlock_volumes,
     write_bytes_retry,
 )
+from core.identity import DriveIdentity, validate_handle
 
 logger = logging.getLogger("flint")
 
@@ -54,6 +55,7 @@ class CloneWorker(QThread):
         target_letters: list[str] | None = None,
         cancel_event: Event | None = None,
         zero_tail: bool = True,
+        target_identity: DriveIdentity | None = None,
     ) -> None:
         super().__init__()
         self.source_path = source_path
@@ -61,6 +63,7 @@ class CloneWorker(QThread):
         self.source_letters = source_letters or []
         self.target_letters = target_letters or []
         self.cancel_event = cancel_event
+        self.target_identity = target_identity
         # B08: zero-fill the target tail (source_size → capacity) so a larger
         # target does not keep a remnant of its previous contents.
         self.zero_tail = zero_tail
@@ -93,9 +96,15 @@ class CloneWorker(QThread):
         )
 
     def _open_target(self) -> Any:
-        return open_drive(
+        handle = open_drive(
             self.target_path, write=True, exclusive=not self.target_letters
         )
+        try:
+            validate_handle(handle, self.target_identity, operation="clone")
+        except Exception:
+            kernel32().CloseHandle(handle)
+            raise
+        return handle
 
     def _source_size(self, handle: Any) -> int:
         return drive_size(handle)

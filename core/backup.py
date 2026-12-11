@@ -25,6 +25,7 @@ from core.deviceio import (
     open_drive,
     unlock_volumes,
 )
+from core.identity import DriveIdentity, validate_handle
 
 logger = logging.getLogger("flint")
 
@@ -50,11 +51,13 @@ class BackupWorker(QThread):
         drive_path: str,
         out_path: str,
         letters: list[str] | None = None,
+        source_identity: DriveIdentity | None = None,
     ) -> None:
         super().__init__()
         self.drive_path = drive_path
         self.out_path = out_path
         self.letters = letters or []
+        self.source_identity = source_identity
         self._canceled = False
         self._finished = False
 
@@ -77,7 +80,17 @@ class BackupWorker(QThread):
         # read handle itself must act as the lock (dwShareMode = 0).  When
         # letters exist the volume locks taken by run() do the locking and
         # the handle stays shareable, matching UsbWriter's pattern.
-        return open_drive(self.drive_path, write=False, exclusive=not self.letters)
+        handle = open_drive(
+            self.drive_path, write=False, exclusive=not self.letters
+        )
+        try:
+            # Read-only, but backing up the wrong stick is still the wrong
+            # result: confirm the opened handle is the selected drive.
+            validate_handle(handle, self.source_identity, operation="back up")
+        except Exception:
+            kernel32().CloseHandle(handle)
+            raise
+        return handle
 
     def _drive_size(self, handle: Any) -> int:
         return drive_size(handle)

@@ -78,6 +78,7 @@ from core.history import (
     import_history,
     load_history,
 )
+from core.identity import DriveIdentity, matches_drive
 from core.log import apply_log_level
 from core.paths import APP_DIR
 from core.updates import (
@@ -277,6 +278,15 @@ class MainWindow(QMainWindow):
         self._queue_sidecar_index = 0
         self._queue_sidecar_image = ""
         self._queue_sidecar_drive: dict[str, Any] | None = None
+        # F4: the queue/fleet sidecar check needs the real digest, hashed off
+        # the GUI thread. The stat stamp makes a cached digest unusable as
+        # soon as the image file changes.
+        self._queue_hash_worker: IsoWorker | None = None
+        self._queue_hash_index = 0
+        self._queue_hash_image = ""
+        self._queue_hash_drive: dict[str, Any] | None = None
+        self._queue_hash_stamp: tuple[int, int] | None = None
+        self._iso_sha256_meta: dict[str, tuple[int, int]] = {}
         # A-06: per-item ISO detection for queue/fleet writes.  The drop
         # zone's _iso_* flags describe a different image, so a queue item
         # must carry its own linux/windows/hybrid result into the shared
@@ -646,6 +656,10 @@ class MainWindow(QMainWindow):
                 self._queue_probe_worker is not None
                 and self._queue_probe_worker.isRunning()
             )
+            or (
+                self._queue_hash_worker is not None
+                and self._queue_hash_worker.isRunning()
+            )
             # W2: the counterfeit-capacity probe and the update
             # checker/downloader/digest fetcher are in-flight work too;
             # _shutdown has to join them, so closing must be blocked on
@@ -789,7 +803,7 @@ class MainWindow(QMainWindow):
                 size = DriveDetector.format_size(
                     drive["size_gb"] * 1_000_000_000
                 )
-                serial = self._serial_tail(drive)
+                serial = (drive.get("serial") or "").strip()
                 letters = drive.get("letters") or (
                     [drive["letter"]] if drive.get("letter") else []
                 )
@@ -805,6 +819,8 @@ class MainWindow(QMainWindow):
                 action = menu.addAction(label)
                 assert action is not None
                 if serial:
+                    # The typed destructive confirmation needs the full
+                    # serial; the picker is where the target is identified.
                     action.setToolTip(f"S/N {serial}")
                 action.setCheckable(True)
                 action.setChecked(
@@ -974,6 +990,7 @@ class MainWindow(QMainWindow):
                 drive["size_gb"] * 1_000_000_000
             )
             serial = self._serial_tail(drive)
+            full_serial = (drive.get("serial") or "").strip()
             self._chip_dot.setProperty("dim", False)
             self._drive_name.setProperty("dim", False)
             self._drive_sub.setProperty("dim", False)
@@ -992,8 +1009,10 @@ class MainWindow(QMainWindow):
                 sub += f" \u00b7 S/N \u2026{serial}"
             self._drive_sub.setText(sub)
             detail = f"{name} \u00b7 {size} \u00b7 {letter_label}"
-            if serial:
-                detail += f" \u00b7 S/N \u2026{serial}"
+            if full_serial:
+                # The destructive confirmation requires the full serial, so
+                # it must be readable somewhere before the dialog opens.
+                detail += f" \u00b7 S/N {full_serial}"
             self._target_detail.setText(detail)
             self._target_change.setVisible(True)
             self._target_admin_btn.setVisible(False)
@@ -1155,36 +1174,77 @@ class MainWindow(QMainWindow):
     def _require_typed_confirmation(
         self, drive: dict[str, Any] | None, iso_path: str | None = None
     ) -> bool:
-        """Require the user to type a short confirmation string before destructive ops.
+        """Require the full target identity before a destructive operation.
 
-        If the drive has a serial number, require the last 4 characters of the
-        serial. Otherwise require the user to type the drive model/name.
-        Returns True if confirmed, False otherwise.
+        The drive's complete serial number must be typed (the model/name when
+        the hardware reports no serial).  The expected value is deliberately
+        never rendered in the prompt: it is shown on the drive card and in
+        the drive picker, so confirmation requires reading the actual target
+        instead of copying the answer out of the dialog.
+
+        Returns True only for a non-blank, exact (case-insensitive) match;
+        cancellation and blank input return False.
         """
         if not drive:
             return False
         serial = (drive.get("serial") or "").strip()
-        if serial and len(serial) >= 4:
-            want = serial[-4:]
-            prompt = f"Type the last 4 characters of the drive serial to confirm: …{want}"
+        name = (
+            drive.get("model") or drive.get("name") or "unknown device"
+        ).strip()
+        if serial:
+            expected = serial
+            requested = "full drive serial number"
+            placeholder = "Full drive serial"
         else:
-            want = (drive.get("model") or drive.get("name") or "").strip()
-            if not want:
-                return False
-            prompt = f"Type the drive model/name to confirm: {want}"
+            expected = name
+            requested = "drive model/name (this drive reports no serial)"
+            placeholder = "Drive model/name"
+        if not expected:
+            return False
+
+        letters = drive.get("letters") or (
+            [drive["letter"]] if drive.get("letter") else []
+        )
+        letter_label = (
+            ", ".join(f"{letter}:" for letter in letters)
+            if letters
+            else "no drive letter"
+        )
+        size = DriveDetector.format_size(
+            (drive.get("size_gb") or 0) * 1_000_000_000
+        )
+        lines = [
+            f"Target: {name}",
+            f"Capacity: {size}",
+            f"Drive letters: {letter_label}",
+        ]
+        if drive.get("physical_path"):
+            lines.append(f"Device: {drive['physical_path']}")
+        if iso_path:
+            lines.append(f"Image: {os.path.basename(iso_path)}")
+        lines += [
+            "",
+            f"Type the {requested} to confirm.",
+            "The entire drive is erased. This cannot be undone.",
+        ]
+        if serial:
+            lines.append(
+                "The serial is shown on the drive card and in the drive "
+                "picker."
+            )
 
         text, ok = dialogs.input_text(
             self,
             title="Confirm destructive action",
-            message=prompt,
+            message="\n".join(lines),
+            placeholder=placeholder,
         )
         if not ok:
             return False
         entered = text.strip()
-        # match case-insensitively for names; exact match for serial tail
-        if serial and len(serial) >= 4:
-            return entered == want
-        return entered.lower() == want.lower()
+        if not entered:
+            return False
+        return entered.casefold() == expected.casefold()
 
     def _on_drives_ready(self, drives: list[dict[str, Any]]) -> None:
         if not drives and self._detector.last_error:
@@ -1282,7 +1342,7 @@ class MainWindow(QMainWindow):
         if path != getattr(self._iso_zone, "path", None):
             return
         if ok and digest:
-            self._iso_sha256_cache[path] = digest
+            self._remember_digest(path, digest)
         source = getattr(self._iso_zone, "source_path", None) or path
         if ok and digest:
             # U09: remember the selection the user actually made (the
@@ -2434,6 +2494,7 @@ class MainWindow(QMainWindow):
             self._hash_worker,
             self._sidecar_worker,
             self._queue_probe_worker,
+            self._queue_hash_worker,
             self._fake_worker,
             self._page_verifier,
             self._verifier,
@@ -3669,6 +3730,8 @@ class MainWindow(QMainWindow):
             self._sidecar_worker.cancel()
         if self._queue_probe_worker is not None:
             self._queue_probe_worker.cancel()
+        if self._queue_hash_worker is not None:
+            self._queue_hash_worker.cancel()
         if self._page_verifier is not None:
             self._page_verifier.cancel()
         if self._verifier is not None:
@@ -3695,6 +3758,13 @@ class MainWindow(QMainWindow):
         self._on_cancel_clicked()
 
     def _recheck_drive(self, drive: dict[str, Any]) -> dict[str, Any] | None:
+        """Re-find *drive* in the latest scan and confirm it is unchanged.
+
+        Returns the fresh record, or None when the drive is gone, the
+        serial changed, or the capacity no longer matches what the user
+        selected. The stronger, handle-based check runs inside the worker
+        immediately before I/O (core.identity.validate_handle).
+        """
         current = next(
             (
                 d
@@ -3705,11 +3775,12 @@ class MainWindow(QMainWindow):
         )
         if current is None:
             return None
-        if (
-            drive.get("serial")
-            and current.get("serial")
-            and drive["serial"] != current["serial"]
-        ):
+        expected = DriveIdentity.from_drive(drive)
+        if expected is None:
+            return None
+        problem = matches_drive(expected, current)
+        if problem:
+            logger.warning("drive identity changed: %s", problem)
             return None
         return current
 
@@ -3859,6 +3930,15 @@ class MainWindow(QMainWindow):
                 "flashing blocked"
             )
             return
+        if (
+            self._sidecar_status in ("ok", "pending")
+            and self._fresh_digest(iso) is None
+        ):
+            self._progress.set_error(
+                "The image changed since its checksum was validated \u2014 "
+                "re-select it"
+            )
+            return
         if not self._current_drive:
             if self._drives:
                 self._show_drive_picker()
@@ -3962,7 +4042,7 @@ class MainWindow(QMainWindow):
         if (
             self._fleet_busy
             and writer_kwargs.get("write_mode", "auto") != "filecopy"
-            and not self._iso_sha256_cache.get(iso)
+            and not self._fresh_digest(iso)
         ):
             self._start_write_hash(
                 iso, drive_path, drive_letters, writer_kwargs, drive
@@ -3986,7 +4066,7 @@ class MainWindow(QMainWindow):
                 chunk_size -= chunk_size % 4096
                 # U12: the digest is guaranteed by the cache gate at the
                 # top of this method; never hash on the GUI thread here.
-                source_digest = self._iso_sha256_cache.get(iso, "")
+                source_digest = self._fresh_digest(iso) or ""
                 if not source_digest:
                     raise ValueError("image digest not available")
                 options = {
@@ -4088,6 +4168,7 @@ class MainWindow(QMainWindow):
             iso,
             drive_path,
             letters=drive_letters,
+            target_identity=DriveIdentity.from_drive(drive),
             **writer_kwargs,
         )
         self._writer = writer
@@ -4167,7 +4248,7 @@ class MainWindow(QMainWindow):
             return
         if payload is None:
             return
-        self._iso_sha256_cache[path] = digest
+        self._remember_digest(path, digest)
         self._begin_write(*payload)
 
     def _reset_after_hash(self) -> None:
@@ -4485,7 +4566,12 @@ class MainWindow(QMainWindow):
         if self._tray is not None:
             self._tray.setToolTip("Flint \u2014 Wiping\u2026")
 
-        worker = WipeWorker(drive_path, letters, method=method)
+        worker = WipeWorker(
+            drive_path,
+            letters,
+            method=method,
+            target_identity=DriveIdentity.from_drive(current),
+        )
         self._wipe_worker = worker
         self._wipe_method = method
         self._wipe_verify = None
@@ -5190,16 +5276,49 @@ class MainWindow(QMainWindow):
         self._queue_flags_image = image
         self._queue_sidecar_step(index, selected)
 
+    @staticmethod
+    def _file_stamp(path: str) -> tuple[int, int] | None:
+        """``(mtime_ns, size)`` for cache freshness, or None if unreadable."""
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
+
+    def _remember_digest(self, path: str, digest: str) -> None:
+        """Cache a digest together with the file state it was computed on."""
+        self._iso_sha256_cache[path] = digest
+        stamp = self._file_stamp(path)
+        if stamp is None:
+            self._iso_sha256_meta.pop(path, None)
+        else:
+            self._iso_sha256_meta[path] = stamp
+
+    def _fresh_digest(self, path: str) -> str | None:
+        """The cached digest only while the image is unchanged.
+
+        A stale entry is dropped instead of returned: a digest from before
+        an in-place edit of the image must never authorize a sidecar match
+        or be recorded as the image hash of a later write.
+        """
+        digest = self._iso_sha256_cache.get(path)
+        if not digest:
+            return None
+        if self._file_stamp(path) != self._iso_sha256_meta.get(path):
+            self._iso_sha256_cache.pop(path, None)
+            self._iso_sha256_meta.pop(path, None)
+            return None
+        return digest
+
     def _queue_sidecar_step(
         self, index: int, selected: dict[str, Any] | None
     ) -> None:
-        """U14: per-item safety check between detection and the writer.
+        """Per-item checksum gate between detection and the writer.
 
-        An unreadable or mismatching sidecar blocks the item cheaply
-        (digest unknown here; the writer hashes the image itself during
-        verification). Locating one is a stat; evaluating it is a file
-        read, so that part runs on a worker and resumes through
-        ``_on_queue_sidecar_checked``.
+        A present sidecar is only meaningful against the real image digest,
+        so the digest is hashed off the GUI thread when it is not cached
+        (and the cache is invalidated when the file changes). Unreadable,
+        malformed or mismatching sidecars stop the item before any write.
         """
         images = (
             self._fleet.images
@@ -5212,6 +5331,90 @@ class MainWindow(QMainWindow):
         if checksum_mod.find_sidecar(image) is None:
             self._continue_queue_item(index, selected)
             return
+        digest = self._fresh_digest(image)
+        if digest is None:
+            self._start_queue_sidecar_hash(index, selected, image)
+            return
+        self._start_queue_sidecar_check(index, selected, image, digest)
+
+    def _start_queue_sidecar_hash(
+        self,
+        index: int,
+        selected: dict[str, Any] | None,
+        image: str,
+    ) -> None:
+        if (
+            self._queue_hash_worker is not None
+            and self._queue_hash_worker.isRunning()
+        ):
+            return
+        stamp = self._file_stamp(image)
+        if stamp is None:
+            self._fail_queue(
+                f"{os.path.basename(image)} disappeared before it could be "
+                "checksummed"
+            )
+            return
+        self._queue_hash_index = index
+        self._queue_hash_image = image
+        self._queue_hash_drive = selected
+        self._queue_hash_stamp = stamp
+        worker = IsoWorker(image)
+        self._queue_hash_worker = worker
+        worker.hash_done.connect(self._on_queue_sidecar_hash_done)
+        worker.progress.connect(self._progress.set_progress)
+        self._progress.set_phase("Validating image")
+        self._progress.set_progress(0)
+        worker.start()
+
+    def _on_queue_sidecar_hash_done(
+        self, path: str, ok: bool, digest: str
+    ) -> None:
+        worker = self._queue_hash_worker
+        if worker is None:
+            return
+        sender = self.sender()
+        if sender is not None and sender is not worker:
+            return
+        self._queue_hash_worker = None
+        self._retire(worker)
+        if not self._queue_hash_image or path != self._queue_hash_image:
+            return
+        index = self._queue_hash_index
+        selected = self._queue_hash_drive
+        stamp = self._queue_hash_stamp
+        self._queue_hash_image = ""
+        self._queue_hash_drive = None
+        self._queue_hash_stamp = None
+        if worker.isInterruptionRequested():
+            if self._fleet_busy:
+                self._disarm_fleet("Fleet mode stopped")
+            else:
+                self._fail_queue("cancelled")
+            return
+        if not (self._queue_active or self._fleet_busy):
+            return
+        if not ok or not digest:
+            self._fail_queue(
+                f"could not checksum {os.path.basename(path)} for validation"
+            )
+            return
+        if self._file_stamp(path) != stamp:
+            self._fail_queue(
+                f"{os.path.basename(path)} changed while it was being "
+                "validated \u2014 re-add it"
+            )
+            return
+        self._remember_digest(path, digest)
+        self._start_queue_sidecar_check(index, selected, path, digest)
+
+    def _start_queue_sidecar_check(
+        self,
+        index: int,
+        selected: dict[str, Any] | None,
+        image: str,
+        digest: str,
+    ) -> None:
         if (
             self._sidecar_worker is not None
             and self._sidecar_worker.isRunning()
@@ -5220,7 +5423,7 @@ class MainWindow(QMainWindow):
         self._queue_sidecar_index = index
         self._queue_sidecar_image = image
         self._queue_sidecar_drive = selected
-        worker = SidecarCheckWorker(image)
+        worker = SidecarCheckWorker(image, digest)
         self._sidecar_worker = worker
         worker.checked.connect(self._on_queue_sidecar_checked)
         worker.start()
@@ -5236,7 +5439,7 @@ class MainWindow(QMainWindow):
         if not self._queue_sidecar_image or image != self._queue_sidecar_image:
             return
         self._queue_sidecar_image = ""
-        if status in ("error", "mismatch"):
+        if status in ("error", "mismatch", "pending"):
             if self._fleet_busy:
                 self._disarm_fleet(f"checksum problem on {image}")
             else:
@@ -5296,6 +5499,15 @@ class MainWindow(QMainWindow):
         drive_path = self._drive_path_for(selected)
         if not drive_path:
             self._fail_queue(f"could not resolve drive path for {selected.get('letter', '?')}")
+            return
+        if (
+            checksum_mod.find_sidecar(image) is not None
+            and self._fresh_digest(image) is None
+        ):
+            self._fail_queue(
+                f"{os.path.basename(image)} changed after its checksum was "
+                "validated \u2014 re-add it"
+            )
             return
         self._begin_write(
             image,
@@ -5640,6 +5852,7 @@ class MainWindow(QMainWindow):
             out_path,
             letters=current.get("letters")
             or ([current["letter"]] if current.get("letter") else []),
+            source_identity=DriveIdentity.from_drive(current),
         )
         worker.digest.connect(lambda d: setattr(self, "_backup_digest", d))
         self._backup_worker = worker
@@ -5737,6 +5950,7 @@ class MainWindow(QMainWindow):
             fresh_target["physical_path"],
             source_letters=current_source.get("letters") or [],
             target_letters=fresh_target.get("letters") or [],
+            target_identity=DriveIdentity.from_drive(fresh_target),
         )
         self._clone_worker = worker
         self._clone_source = current_source
@@ -6113,10 +6327,9 @@ class MainWindow(QMainWindow):
         image = self._active_write_image or (self._iso_zone.path or "")
         digest: str | None = None
         if image:
-            if image == self._iso_zone.path:
-                digest = self._iso_zone.digest
-            if digest is None:
-                digest = self._iso_sha256_cache.get(image)
+            # Only a digest that still matches the file on disk may be
+            # recorded as the image hash of this write.
+            digest = self._fresh_digest(image)
 
         boot: str | None = None
         boot_status: str | None = None

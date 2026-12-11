@@ -21,6 +21,7 @@ from core.deviceio import (
     unlock_volumes,
     write_bytes_retry,
 )
+from core.identity import DriveIdentity, validate_handle
 
 logger = logging.getLogger("flint")
 
@@ -64,12 +65,14 @@ class WipeWorker(QThread):
         letters: list[str] | None = None,
         method: str = "zero",
         verify: bool = True,
+        target_identity: DriveIdentity | None = None,
     ) -> None:
         super().__init__()
         self.drive_path = drive_path
         self.letters = letters or []
         self.method = method
         self.verify = verify
+        self.target_identity = target_identity
         # Per-run seed so the random pass is unrecoverable without it, yet
         # reproducible so the verification pass can read the drive back and
         # confirm the exact pattern that was written.
@@ -96,9 +99,15 @@ class WipeWorker(QThread):
         # open handle has to be the lock itself - exactly what the writer,
         # backup and clone workers already do. Without it two processes can
         # hold \\.\PHYSICALDRIVEn for writing at the same time.
-        return int(
+        handle = int(
             open_drive(self.drive_path, write=True, exclusive=not self.letters)
         )
+        try:
+            validate_handle(handle, self.target_identity, operation="wipe")
+        except Exception:
+            kernel32().CloseHandle(handle)
+            raise
+        return handle
 
     def _drive_size(self, handle: int) -> int:
         return drive_size(ctypes.c_void_p(handle))

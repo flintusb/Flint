@@ -4,6 +4,7 @@
 
 import json
 import os
+import sys
 
 import pytest
 
@@ -2450,6 +2451,119 @@ def test_ensure_elevated_waits_for_a_child_started_at_the_timeout(
     assert cli.ensure_elevated(["flint", "flash"]) == cli.EXIT_OK
     assert proc.terminated
     assert waited == [4321]
+
+
+def _argument_string_from_relay(ps: str) -> str:
+    """Extract and unquote the Start-Process -ArgumentList literal."""
+    marker = "-ArgumentList "
+    start = ps.index(marker) + len(marker)
+    assert ps[start] == "'"
+    out: list[str] = []
+    i = start + 1
+    while i < len(ps):
+        if ps[i] == "'":
+            if i + 1 < len(ps) and ps[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            break
+        out.append(ps[i])
+        i += 1
+    return "".join(out)
+
+
+def _parse_windows_command_line(cmdline: str) -> list[str]:
+    """Authoritative MSVCRT parsing, the same rules the child process uses."""
+    import ctypes
+    from ctypes import wintypes
+
+    argc = ctypes.c_int()
+    shell32 = ctypes.windll.shell32
+    shell32.CommandLineToArgvW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    argv = shell32.CommandLineToArgvW(cmdline, ctypes.byref(argc))
+    try:
+        return [argv[i] for i in range(argc.value)]
+    finally:
+        ctypes.windll.kernel32.LocalFree(argv)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["list"],
+        [
+            "flash",
+            "--image",
+            r"C:\images\ubuntu 24.04.iso",
+            "--drive",
+            "E:",
+            "--confirm",
+            "4C530001270509112345",
+        ],
+        ["backup", "--drive", "E:", "--out", r"C:\backups\my stick.img"],
+        ["wipe", "--drive", "E:", "--confirm", 'SER"WITH"QUOTES'],
+        ["flash", "--image", "C:\\\u00fcn\u00efcode\\im\u00e4ge.iso"],
+        ["flash", "--image", "O'Brien.iso"],
+        ["flash", "--image", "", "--drive", "E:"],
+    ],
+)
+def test_elevated_child_receives_the_same_argument_vector(
+    monkeypatch, args
+):
+    """Round-trip through Start-Process quoting to the child's argv parser."""
+    proc = _FakeElevationProc()
+    captured: list[str] = []
+    monkeypatch.setattr(cli, "ensure_elevated", _REAL_ENSURE_ELEVATED)
+    monkeypatch.setattr(
+        cli.ctypes.windll.shell32, "IsUserAnAdmin", lambda: False
+    )
+    monkeypatch.setattr(
+        cli, "_run_elevated_relaunch", lambda ps: captured.append(ps) or proc
+    )
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        cli, "_read_elevation_status", lambda path: (True, 4321, 0)
+    )
+    monkeypatch.setattr(
+        cli, "_wait_for_elevated_child", lambda *a: (0, 0)
+    )
+
+    argv = [sys.executable, *args]
+    assert cli.ensure_elevated(argv) == cli.EXIT_OK
+    cmdline = _argument_string_from_relay(captured[0])
+    assert _parse_windows_command_line(cmdline) == args
+
+
+def test_elevated_arguments_do_not_carry_powershell_quotes(
+    monkeypatch,
+):
+    """The previous format passed literal single quotes to the child."""
+    proc = _FakeElevationProc()
+    captured: list[str] = []
+    monkeypatch.setattr(cli, "ensure_elevated", _REAL_ENSURE_ELEVATED)
+    monkeypatch.setattr(
+        cli.ctypes.windll.shell32, "IsUserAnAdmin", lambda: False
+    )
+    monkeypatch.setattr(
+        cli, "_run_elevated_relaunch", lambda ps: captured.append(ps) or proc
+    )
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        cli, "_read_elevation_status", lambda path: (True, 4321, 0)
+    )
+    monkeypatch.setattr(
+        cli, "_wait_for_elevated_child", lambda *a: (0, 0)
+    )
+    cli.ensure_elevated([sys.executable, "flash", "--image", "x.iso"])
+    parsed = _parse_windows_command_line(
+        _argument_string_from_relay(captured[0])
+    )
+    assert parsed == ["flash", "--image", "x.iso"]
+    assert all(not arg.startswith("'") for arg in parsed)
 
 
 def test_elevation_status_protocol_round_trip(tmp_path, monkeypatch):

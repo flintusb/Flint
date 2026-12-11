@@ -28,6 +28,7 @@ from core.deviceio import (
     unlock_volumes,
     write_bytes_retry,
 )
+from core.identity import DriveIdentity, validate_handle
 
 logger = logging.getLogger("flint")
 
@@ -158,6 +159,7 @@ class UsbWriter(QThread):
         origin_size: int | None = None,
         origin_sha256: str | None = None,
         cancel_event: Event | None = None,
+        target_identity: DriveIdentity | None = None,
     ) -> None:
         super().__init__()
         self.iso_path = iso_path
@@ -190,6 +192,9 @@ class UsbWriter(QThread):
         self.origin_size = origin_size
         self.origin_sha256 = origin_sha256
         self.cancel_event = cancel_event
+        # What the user confirmed. Checked against the opened handle right
+        # before I/O so a swapped drive in the same slot is refused.
+        self.target_identity = target_identity
         self._canceled = False
         self._finished = False
 
@@ -220,7 +225,7 @@ class UsbWriter(QThread):
         # handle stays shareable, exactly as before.
         exclusive = not self.letters
         try:
-            return int(
+            handle = int(
                 open_drive(
                     self.drive_path,
                     write=True,
@@ -237,6 +242,38 @@ class UsbWriter(QThread):
                     "antivirus) and try again."
                 ) from exc
             raise
+        try:
+            self._validate_target(handle)
+        except Exception:
+            kernel32().CloseHandle(handle)
+            raise
+        return handle
+
+    def _validate_target(self, handle: int) -> None:
+        """Refuse a handle that is not the drive the user confirmed.
+
+        Runs on the already-open handle, immediately before I/O, so a
+        drive swapped into the same ``\\\\.\\PHYSICALDRIVEn`` slot after the
+        selection was made cannot receive the write.
+        """
+        validate_handle(handle, self.target_identity, operation="write")
+
+    def _validate_before_partition(self) -> None:
+        """Identity check before diskpart wipes the target's partition table.
+
+        File-copy mode cannot keep the raw handle open while diskpart runs,
+        so the drive is validated through a short read-only handle right
+        before partitioning. A swap in the remaining window is not
+        detectable this way; the post-partition copy still verifies the
+        payload and the drive's own errors surface normally.
+        """
+        if self.target_identity is None:
+            return
+        handle = int(open_drive(self.drive_path, write=False))
+        try:
+            self._validate_target(handle)
+        finally:
+            kernel32().CloseHandle(handle)
 
     def _drive_size(self, handle: int) -> int:
         return drive_size(handle)
@@ -325,6 +362,7 @@ class UsbWriter(QThread):
             if self._cancel_requested():
                 self._finish_cancelled(manifest)
                 return
+            self._validate_before_partition()
             self.phase.emit("Preparing partition")
             letter = diskpart.prepare_partition(
                 diskpart.drive_number_from_path(self.drive_path),

@@ -2,10 +2,9 @@
 
 Write disk images to USB drives on Windows 10/11, then verify that every byte was written correctly.
 
-**Current release: 2.1.6** — instant CLI command overview, one-command
-desktop app launch, wakeable drive polling, durable deployment campaigns,
-safe resumable writes, bounded multi-drive deployment, audit reports,
-clone read-back verification, and structured boot-confidence diagnostics.
+**Current release: 2.1.7** — drive-identity re-validation on the opened handle
+before every raw write, full-serial destructive confirmation, checksum-sidecar
+enforcement in the queue and fleet, and corrected UAC argument quoting.
 
 [![Release](https://img.shields.io/github/v/release/flintusb/Flint)](https://github.com/flintusb/Flint/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/flintusb/Flint/total)](https://github.com/flintusb/Flint/releases)

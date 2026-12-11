@@ -190,15 +190,132 @@ def test_queue_item_defers_while_sidecar_check_runs(
     (tmp_path / "os.img.sha256").write_text(digest + "  os.img\n")
     try:
         w._current_drive = _drive()
+        w._queue_active = True
         w._queue_items = [str(image)]
         w._queue_list.addItem(str(image))
-        # U14: a present sidecar defers the start to a worker.
+        # F4: the image digest is hashed on a worker first, then the
+        # sidecar is checked against it before the write starts.
         w._start_queue_item(0)
         assert begun == []
-        assert w._sidecar_worker is not None
+        assert w._queue_hash_worker is not None
         assert _wait_until(lambda: begun != [])
         assert begun == [str(image)]
         assert w._sidecar_worker is None
+    finally:
+        w._shutdown()
+
+
+def test_queue_item_with_mismatched_sidecar_is_blocked(
+    qapp, tmp_path, monkeypatch
+):
+    from ui import window as window_mod
+
+    w = _make_window(qapp, tmp_path)
+    begun: list[str] = []
+    fails: list[str] = []
+    monkeypatch.setattr(
+        window_mod.MainWindow,
+        "_begin_write",
+        lambda self, iso, *a, **k: begun.append(iso),
+    )
+    monkeypatch.setattr(
+        window_mod.MainWindow,
+        "_fail_queue",
+        lambda self, reason: fails.append(reason),
+    )
+    image = tmp_path / "os.img"
+    image.write_bytes(os.urandom(4096))
+    (tmp_path / "os.img.sha256").write_text("b" * 64 + "  os.img\n")
+    try:
+        w._current_drive = _drive()
+        w._queue_active = True
+        w._queue_items = [str(image)]
+        w._queue_list.addItem(str(image))
+        w._start_queue_item(0)
+        assert begun == []
+        assert _wait_until(lambda: fails != [])
+        assert "checksum problem" in fails[0]
+        assert begun == []
+    finally:
+        w._shutdown()
+
+
+def test_queue_item_with_matching_sidecar_starts(
+    qapp, tmp_path, monkeypatch
+):
+    from ui import window as window_mod
+
+    w = _make_window(qapp, tmp_path)
+    begun: list[str] = []
+    monkeypatch.setattr(
+        window_mod.MainWindow,
+        "_begin_write",
+        lambda self, iso, *a, **k: begun.append(iso),
+    )
+    image = tmp_path / "os.img"
+    image.write_bytes(os.urandom(4096))
+    digest = hashlib.sha256(image.read_bytes()).hexdigest()
+    (tmp_path / "os.img.sha256").write_text(digest + "  os.img\n")
+    try:
+        w._current_drive = _drive()
+        w._queue_active = True
+        w._queue_items = [str(image)]
+        w._queue_list.addItem(str(image))
+        w._start_queue_item(0)
+        assert _wait_until(lambda: begun != [])
+        assert begun == [str(image)]
+    finally:
+        w._shutdown()
+
+
+def test_fleet_blocks_on_mismatched_sidecar(qapp, tmp_path, monkeypatch):
+    from core.fleet import FleetSession
+    from ui import window as window_mod
+
+    w = _make_window(qapp, tmp_path)
+    begun: list[str] = []
+    disarmed: list[str | None] = []
+    monkeypatch.setattr(
+        window_mod.MainWindow,
+        "_begin_write",
+        lambda self, iso, *a, **k: begun.append(iso),
+    )
+    monkeypatch.setattr(
+        window_mod.MainWindow,
+        "_disarm_fleet",
+        lambda self, reason=None: disarmed.append(reason),
+    )
+    image = tmp_path / "os.img"
+    image.write_bytes(os.urandom(4096))
+    (tmp_path / "os.img.sha256").write_text("c" * 64 + "  os.img\n")
+    try:
+        drive = _drive()
+        w._fleet = FleetSession(images=[str(image)])
+        w._fleet_busy = True
+        w._queue_items = [str(image)]
+        w._start_queue_item(0, drive)
+        assert begun == []
+        assert _wait_until(lambda: disarmed != [])
+        assert disarmed[0] is not None
+        assert "checksum problem" in disarmed[0]
+        assert begun == []
+    finally:
+        w._shutdown()
+
+
+def test_cached_digest_is_invalidated_when_the_image_changes(
+    qapp, tmp_path, monkeypatch
+):
+    w = _make_window(qapp, tmp_path)
+    image = tmp_path / "os.img"
+    image.write_bytes(b"first")
+    try:
+        w._remember_digest(str(image), "a" * 64)
+        assert w._fresh_digest(str(image)) == "a" * 64
+        image.write_bytes(b"second version, different size")
+        assert w._fresh_digest(str(image)) is None
+        # The stale entry is dropped, not merely hidden.
+        assert str(image) not in w._iso_sha256_cache
     finally:
         w._shutdown()
 
@@ -219,6 +336,7 @@ def test_queue_item_without_sidecar_starts_synchronously(
     image.write_bytes(os.urandom(4096))
     try:
         w._current_drive = _drive()
+        w._queue_active = True
         w._queue_items = [str(image)]
         w._queue_list.addItem(str(image))
         # No sidecar -> the stat-only fast path stays synchronous
@@ -253,6 +371,7 @@ def test_queue_item_with_unreadable_sidecar_fails_off_thread(
     (tmp_path / "os.img.sha256").write_text("not a digest at all\n")
     try:
         w._current_drive = _drive()
+        w._queue_active = True
         w._queue_items = [str(image)]
         w._queue_list.addItem(str(image))
         w._start_queue_item(0)

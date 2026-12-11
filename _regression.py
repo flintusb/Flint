@@ -463,7 +463,7 @@ _hush_poller(w3)
 w3._detector.list_removable_drives = lambda: [FAKE]
 assert w3._progress._title.text() == "Ready"
 w3._select_drive(FAKE)
-assert "Sdisk" in w3._target_detail.text() and "S/N \u2026S9" in w3._target_detail.text()
+assert "Sdisk" in w3._target_detail.text() and "S/N S9" in w3._target_detail.text()
 check("idle Ready + target drive card")
 
 w3._detector.last_error = "boom"
