@@ -81,6 +81,14 @@ with required reviewers and move the two secrets into it as environment
 secrets. The protected environment then gates any job that references it,
 so a compromised workflow cannot read the key without approval.
 
+> **Current configuration note (audited 2026-12-12):** the `update-signing`
+> environment exists but reports **no protection rules**, and the same two
+> secrets also exist at repository level. Repository secrets are readable by
+> every workflow in the repository and bypass the environment. Add required
+> reviewers to `update-signing`, then delete the repository-level copies
+> (`FLINT_UPDATE_SIGNING_KEY`, `FLINT_UPDATE_KEY_ID`) once the environment
+> copies are confirmed.
+
 **Do not** add the key as a repository *variable*, in `env:` at workflow
 level, or in any file. The release workflow writes it to a runner-temp file,
 uses it, and deletes it in a `finally` block; it is never echoed.
@@ -89,14 +97,18 @@ uses it, and deletes it in a `finally` block; it is never echoed.
 
 `.github/workflows/publish.yml`, on a `v*` tag push:
 
-1. Builds and (optionally) Authenticode-signs `dist/flint.exe`.
-2. Computes the exe SHA-256.
-3. If `FLINT_UPDATE_SIGNING_KEY` and `FLINT_UPDATE_KEY_ID` are set:
-   `scripts/update_signing.py release` writes `dist/flint-update.json` and
-   `dist/flint-update.json.sig`.
-4. The GitHub Release job attaches those two files when they exist. Without
-   the secrets the release is still created, but without a manifest, so the
-   in-app updater refuses it (manual download still works).
+1. `build-exe` builds and (optionally) Authenticode-signs `dist/flint.exe`
+   and computes its SHA-256.
+2. `sign-manifest` runs in the `update-signing` environment with
+   `contents: read`. It downloads the exe artifact, writes the signing key to
+   a runner-temp file, runs `scripts/update_signing.py release`, then runs
+   `selfcheck` to prove the signed manifest verifies against the public key
+   pinned in `core/update_keys.py`. The key file is deleted in `finally`.
+   The signed files are uploaded as the `flint-update-manifest` artifact.
+3. The GitHub Release job attaches `flint-update.json` and
+   `flint-update.json.sig` when that artifact exists. Without the secrets the
+   release is still created, but without a manifest, so the in-app updater
+   refuses it (manual download still works).
 
 ## 5. Key rotation and revocation
 

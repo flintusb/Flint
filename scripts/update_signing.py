@@ -206,6 +206,37 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_selfcheck(args: argparse.Namespace) -> int:
+    """Verify a signed manifest against the keys pinned in the repository.
+
+    This is the release-time check that the CI private key and the
+    committed public key belong together. It never reads a private key.
+    """
+    from core.update_keys import UPDATE_PUBLIC_KEYS
+
+    if not UPDATE_PUBLIC_KEYS:
+        print(
+            "self-check failed: no public keys are pinned in "
+            "core/update_keys.py",
+            file=sys.stderr,
+        )
+        return 1
+    manifest_bytes = Path(args.manifest).read_bytes()
+    signature = Path(args.signature).read_text(encoding="ascii")
+    try:
+        manifest = authorize_update(
+            manifest_bytes,
+            signature,
+            current_version="0.0.0",
+            keys=UPDATE_PUBLIC_KEYS,
+        )
+    except (UpdateManifestError, OSError) as exc:
+        print(f"self-check failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"self-check passed: signed by pinned key {manifest.key_id}")
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -251,6 +282,14 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument("--tag")
     verify.add_argument("--exe")
     verify.set_defaults(func=cmd_verify)
+
+    selfcheck = sub.add_parser(
+        "selfcheck",
+        help="verify a signed manifest against the pinned production keys",
+    )
+    selfcheck.add_argument("--manifest", required=True)
+    selfcheck.add_argument("--signature", required=True)
+    selfcheck.set_defaults(func=cmd_selfcheck)
     return parser
 
 

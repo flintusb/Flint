@@ -114,33 +114,6 @@ jobs:
           "sha256=$hash" >> "$env:GITHUB_OUTPUT"
           Get-Content dist\flint.exe.sha256
 
-      - name: Sign update manifest
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
-        env:
-          FLINT_UPDATE_SIGNING_KEY: ${{ secrets.FLINT_UPDATE_SIGNING_KEY }}
-          FLINT_UPDATE_KEY_ID: ${{ secrets.FLINT_UPDATE_KEY_ID }}
-        run: |
-          if (-not $env:FLINT_UPDATE_SIGNING_KEY -or -not $env:FLINT_UPDATE_KEY_ID) {
-            Write-Host "::warning::Update manifest signing skipped - set FLINT_UPDATE_SIGNING_KEY and FLINT_UPDATE_KEY_ID to publish a signed update manifest."
-            exit 0
-          }
-          # The key is written to a runner-temp file, used, and deleted.
-          # It is never printed and never included in an artifact.
-          $key = Join-Path $env:RUNNER_TEMP 'flint-update-signing.key'
-          try {
-            Set-Content -Path $key -Value $env:FLINT_UPDATE_SIGNING_KEY -NoNewline
-            python scripts/update_signing.py release `
-              --exe dist/flint.exe `
-              --tag $env:GITHUB_REF_NAME `
-              --key-id $env:FLINT_UPDATE_KEY_ID `
-              --key-file $key `
-              --out-dir dist
-            if ($LASTEXITCODE -ne 0) { throw 'update manifest signing failed' }
-          } finally {
-            Remove-Item $key -Force -ErrorAction SilentlyContinue
-          }
-
       - name: Smoke test built executable
         shell: pwsh
         run: |
@@ -158,6 +131,74 @@ jobs:
         with:
           name: flint-dist
           path: dist/
+
+  # Signs flint-update.json with the key held by the protected update-signing
+  # environment. Runs after build-exe so the manifest covers the final,
+  # optionally Authenticode-signed executable.
+  sign-manifest:
+    name: Sign update manifest
+    needs: build-exe
+    runs-on: windows-latest
+    environment: update-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: flint-dist
+          path: dist/
+
+      - name: Sign and self-check the update manifest
+        shell: pwsh
+        env:
+          FLINT_UPDATE_SIGNING_KEY: ${{ secrets.FLINT_UPDATE_SIGNING_KEY }}
+          FLINT_UPDATE_KEY_ID: ${{ secrets.FLINT_UPDATE_KEY_ID }}
+        run: |
+          if (-not $env:GITHUB_REF.StartsWith('refs/tags/')) {
+            Write-Host "::warning::Update manifest signing skipped - not a tag build."
+            exit 0
+          }
+          if (-not $env:FLINT_UPDATE_SIGNING_KEY -or -not $env:FLINT_UPDATE_KEY_ID) {
+            Write-Host "::warning::Update manifest signing skipped - the update-signing environment has no key."
+            exit 0
+          }
+          # The key is written to a runner-temp file, used, and deleted.
+          # It is never printed and never included in an artifact.
+          $key = Join-Path $env:RUNNER_TEMP 'flint-update-signing.key'
+          try {
+            Set-Content -Path $key -Value $env:FLINT_UPDATE_SIGNING_KEY -NoNewline
+            python scripts/update_signing.py release `
+              --exe dist/flint.exe `
+              --tag $env:GITHUB_REF_NAME `
+              --key-id $env:FLINT_UPDATE_KEY_ID `
+              --key-file $key `
+              --out-dir dist
+            if ($LASTEXITCODE -ne 0) { throw 'update manifest signing failed' }
+            # Prove the private key matches the public key pinned in the
+            # repository before anything is published.
+            python scripts/update_signing.py selfcheck `
+              --manifest dist/flint-update.json `
+              --signature dist/flint-update.json.sig
+            if ($LASTEXITCODE -ne 0) {
+              throw 'signed manifest does not verify against the pinned public key in core/update_keys.py'
+            }
+          } finally {
+            Remove-Item $key -Force -ErrorAction SilentlyContinue
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flint-update-manifest
+          path: |
+            dist/flint-update.json
+            dist/flint-update.json.sig
+          if-no-files-found: warn
 
   build-sdist:
     name: Build sdist
@@ -243,13 +284,20 @@ jobs:
   # ---------------------------------------------------------------------------
   publish-github:
     name: GitHub Release
-    needs: [build-exe, smoke-test]
+    needs: [build-exe, smoke-test, sign-manifest]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: flint-dist
           path: dist/
+
+      - name: Download signed update manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: flint-update-manifest
+          path: dist/
+        continue-on-error: true
 
       - name: Extract version from tag
         id: version

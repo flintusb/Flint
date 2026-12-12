@@ -187,6 +187,20 @@ def test_public_prints_only_the_registry_entry(tmp_path):
     assert "65537" in result.stdout
 
 
+def test_selfcheck_never_trusts_the_test_key(tmp_path):
+    """The production registry must not accept the disposable test signature."""
+    manifest, signature = _signed_pair(tmp_path)
+    result = _run(
+        "selfcheck",
+        "--manifest",
+        str(manifest),
+        "--signature",
+        str(signature),
+    )
+    assert result.returncode == 1
+    assert "self-check failed" in result.stderr
+
+
 def test_signing_requires_a_private_key(tmp_path):
     manifest = tmp_path / "flint-update.json"
     manifest.write_bytes(_MANIFEST)
