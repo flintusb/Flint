@@ -82,12 +82,10 @@ secrets. The protected environment then gates any job that references it,
 so a compromised workflow cannot read the key without approval.
 
 > **Current configuration note (audited 2026-12-12):** the `update-signing`
-> environment exists but reports **no protection rules**, and the same two
-> secrets also exist at repository level. Repository secrets are readable by
-> every workflow in the repository and bypass the environment. Add required
-> reviewers to `update-signing`, then delete the repository-level copies
-> (`FLINT_UPDATE_SIGNING_KEY`, `FLINT_UPDATE_KEY_ID`) once the environment
-> copies are confirmed.
+> environment exists and holds both secrets; repository-level duplicates
+> have been removed and `can_admins_bypass` is false. The API still reports
+> no required-reviewer protection rule - confirm it in the environment
+> settings before relying on the environment as an approval gate.
 
 **Do not** add the key as a repository *variable*, in `env:` at workflow
 level, or in any file. The release workflow writes it to a runner-temp file,
