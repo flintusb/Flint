@@ -17,6 +17,8 @@ jobs:
   test:
     name: Test & lint
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -50,6 +52,8 @@ jobs:
     name: Build Windows exe
     needs: test
     runs-on: windows-latest
+    permissions:
+      contents: read
     outputs:
       sha256: ${{ steps.checksum.outputs.sha256 }}
     steps:
@@ -204,6 +208,8 @@ jobs:
     name: Build sdist
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -225,6 +231,8 @@ jobs:
     name: Build wheels
     needs: test
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -251,6 +259,8 @@ jobs:
     name: Pip smoke test
     needs: [build-sdist, build-wheels]
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -286,6 +296,8 @@ jobs:
     name: GitHub Release
     needs: [build-exe, smoke-test, sign-manifest]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -305,10 +317,12 @@ jobs:
 
       - name: Detect signed update manifest
         id: manifest
-        shell: pwsh
         run: |
-          $exists = (Test-Path dist/flint-update.json) -and (Test-Path dist/flint-update.json.sig)
-          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if [ -f dist/flint-update.json ] && [ -f dist/flint-update.json.sig ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2.2.1
