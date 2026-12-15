@@ -1,0 +1,61 @@
+name: Preflight update signing
+
+# Manual, non-publishing check that the production key held by the
+# update-signing environment matches the public key pinned in
+# core/update_keys.py. It signs a throwaway file in RUNNER_TEMP, verifies it
+# with the pinned key, and deletes everything. It never builds a release,
+# uploads an artifact, or publishes anything.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  preflight:
+    name: Verify production signing key
+    runs-on: windows-latest
+    environment: update-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Sign and self-check a throwaway manifest
+        shell: pwsh
+        env:
+          FLINT_UPDATE_SIGNING_KEY: ${{ secrets.FLINT_UPDATE_SIGNING_KEY }}
+          FLINT_UPDATE_KEY_ID: ${{ secrets.FLINT_UPDATE_KEY_ID }}
+        run: |
+          if (-not $env:FLINT_UPDATE_SIGNING_KEY -or -not $env:FLINT_UPDATE_KEY_ID) {
+            Write-Host "::error::FLINT_UPDATE_SIGNING_KEY and FLINT_UPDATE_KEY_ID must be set in the update-signing environment."
+            exit 1
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'flint-signing-preflight'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          [IO.File]::WriteAllBytes(
+            (Join-Path $dir 'flint.exe'),
+            [Text.Encoding]::UTF8.GetBytes('Flint signing preflight - not a release artifact')
+          )
+          $key = Join-Path $env:RUNNER_TEMP 'flint-update-signing.key'
+          try {
+            Set-Content -Path $key -Value $env:FLINT_UPDATE_SIGNING_KEY -NoNewline
+            python scripts/update_signing.py release `
+              --exe (Join-Path $dir 'flint.exe') `
+              --tag v99.0.0 `
+              --key-id $env:FLINT_UPDATE_KEY_ID `
+              --key-file $key `
+              --out-dir $dir
+            if ($LASTEXITCODE -ne 0) { throw 'update manifest signing failed' }
+            python scripts/update_signing.py selfcheck `
+              --manifest (Join-Path $dir 'flint-update.json') `
+              --signature (Join-Path $dir 'flint-update.json.sig')
+            if ($LASTEXITCODE -ne 0) { throw 'production key does not match the pinned public key' }
+          } finally {
+            Remove-Item $key -Force -ErrorAction SilentlyContinue
+            Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+          }
