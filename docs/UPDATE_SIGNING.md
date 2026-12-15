@@ -15,11 +15,13 @@ are in `core/update_keys.py`. The client contains **public keys only**.
 `flint-update.json` is canonical JSON (sorted keys, no whitespace):
 
 ```json
-{"alg":"rsa-sha256","asset":"flint.exe","key_id":"flint-release-1","length":43181035,"sha256":"<64 hex>","tag":"v2.1.8"}
+{"alg":"rsa-sha256","asset":"flint.exe","key_id":"flint-release-1","length":<exact byte length>,"sha256":"<64 hex>","tag":"v2.1.8"}
 ```
 
-`flint-update.json.sig` contains the base64 RSA PKCS#1 v1.5 SHA-256
-signature of those exact bytes. Verification also refuses:
+`length` must be the exact byte length of the executable being signed; it is
+shown as a placeholder above. `flint-update.json.sig` contains the base64 RSA
+PKCS#1 v1.5 SHA-256 signature of those exact bytes. Verification also
+refuses:
 
 - an unknown `key_id` or unsupported `alg`,
 - a manifest whose `tag` does not match the release that was checked,
@@ -66,7 +68,8 @@ modulus and exponent. Until this is done, the updater refuses every update.
 
 ## 3. GitHub repository settings
 
-**Secrets** (Settings -> Secrets and variables -> Actions -> Secrets):
+**Environment secrets** (Settings -> Environments -> `update-signing` ->
+Environment secrets):
 
 | Name | Value |
 |---|---|
@@ -76,16 +79,41 @@ modulus and exponent. Until this is done, the updater refuses every update.
 The existing code-signing secrets (`WINDOWS_SIGNING_PFX`,
 `WINDOWS_SIGNING_PASSWORD`) are separate and sign the executable itself.
 
-**Recommended hardening:** create an environment named `update-signing`
-with required reviewers and move the two secrets into it as environment
-secrets. The protected environment then gates any job that references it,
-so a compromised workflow cannot read the key without approval.
+**Recommended hardening (when a second trusted reviewer is available):**
+create an environment named `update-signing` with required reviewers and
+move the two secrets into it as environment secrets. The protected
+environment then gates any job that references it, so a compromised
+workflow cannot read the key without approval.
 
-> **Current configuration note (audited 2026-12-12):** the `update-signing`
+> **Current configuration (audited 2026-12-15):** the `update-signing`
 > environment exists and holds both secrets; repository-level duplicates
-> have been removed and `can_admins_bypass` is false. The API still reports
-> no required-reviewer protection rule - confirm it in the environment
-> settings before relying on the environment as an approval gate.
+> have been removed and `can_admins_bypass` is false. GitHub reports **no
+> protection rules**, so there is no independent required reviewer. Do not
+> describe this environment as reviewer-protected.
+
+### Solo-maintainer risk acceptance
+
+Flint currently has one maintainer and no independent reviewer. The release
+process accepts these limits explicitly:
+
+- **No independent required reviewer.** A second person cannot approve a
+  deployment, so the `update-signing` and `pypi` environments have no
+  reviewer gate. The workflow and tag/version checks are the only automated
+  controls.
+- **Admin bypass is disabled for `update-signing`.** The environment does
+  not let administrators skip its rules, but with no protection rule there
+  is currently nothing to bypass. The `pypi` environment has no protection
+  rules and still allows admin bypass.
+- **Signing secrets are environment-level only.** Repository-level
+  duplicates are absent; the manifest key is available only to a job that
+  names the `update-signing` environment.
+- **Production signing is not proven until CI runs it.** A local self-check
+  or a dry run does not prove the production key, the environment, or the
+  tag pipeline works. Only a real tag build that executes `sign-manifest`
+  and attaches the signed manifest counts.
+
+This is an accepted residual risk, not a claim that the environment is
+protected.
 
 **Do not** add the key as a repository *variable*, in `env:` at workflow
 level, or in any file. The release workflow writes it to a runner-temp file,
@@ -103,11 +131,12 @@ uses it, and deletes it in a `finally` block; it is never echoed.
    `selfcheck` to prove the signed manifest verifies against the public key
    pinned in `core/update_keys.py`. The key file is deleted in `finally`.
    The signed files are uploaded as the `flint-update-manifest` artifact.
-3. The GitHub Release job attaches `flint-update.json` and
-   `flint-update.json.sig`. On a tag build, missing signing secrets fail the
-   `sign-manifest` job, so the release is not published without a manifest.
-   The in-app updater refuses any release that lacks a valid signed manifest
-   (manual download still works).
+3. The GitHub Release job downloads and attaches `flint-update.json` and
+   `flint-update.json.sig` unconditionally. Missing signing secrets fail the
+   `sign-manifest` job, and a missing manifest artifact fails the release
+   job, so the release is not published without a manifest. The in-app
+   updater refuses any release that lacks a valid signed manifest (manual
+   download still works).
 
 ## 5. Key rotation and revocation
 
@@ -140,12 +169,15 @@ python scripts/update_signing.py release `
 ## 7. What remains for production
 
 - Confirm the private half of the pinned `flint-release-1` key is stored
-  offline (or in the protected `update-signing` environment) and matches the
-  public key in `core/update_keys.py`.
-- Confirm the `update-signing` environment has required reviewers; the API
-  still reports no reviewer protection rule (see the note in step 3).
-- Run a real tag release and verify the signed manifest assets are attached.
-- Optionally Authenticode-sign `flint.exe` as well.
+  offline (or in the environment secret) and matches the public key in
+  `core/update_keys.py`.
+- Do not claim the environment is reviewer-protected: it has no protection
+  rules. The solo-maintainer limits are recorded in step 3.
+- Run a real tag release and verify the signed manifest assets are attached
+  and verify against the pinned key.
+- Authenticode-sign `flint.exe` separately if a code-signing certificate is
+  available. Without it, releases are unsigned and may show SmartScreen.
 
 Until the pinned key and the tag release are verified end to end, the
-updater remains untrusted and fails closed.
+updater remains untrusted and fails closed. Local self-checks do not count as
+production signing validation.
