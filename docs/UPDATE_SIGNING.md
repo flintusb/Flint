@@ -104,9 +104,10 @@ uses it, and deletes it in a `finally` block; it is never echoed.
    pinned in `core/update_keys.py`. The key file is deleted in `finally`.
    The signed files are uploaded as the `flint-update-manifest` artifact.
 3. The GitHub Release job attaches `flint-update.json` and
-   `flint-update.json.sig` when that artifact exists. Without the secrets the
-   release is still created, but without a manifest, so the in-app updater
-   refuses it (manual download still works).
+   `flint-update.json.sig`. On a tag build, missing signing secrets fail the
+   `sign-manifest` job, so the release is not published without a manifest.
+   The in-app updater refuses any release that lacks a valid signed manifest
+   (manual download still works).
 
 ## 5. Key rotation and revocation
 
@@ -138,11 +139,13 @@ python scripts/update_signing.py release `
 
 ## 7. What remains for production
 
-- Generate and store the production key (step 1) - not done in this repository.
-- Add its public key to `core/update_keys.py` (step 2) - registry is empty today.
-- Set the two GitHub secrets (step 3).
-- Run a real tag release to publish the signed manifest assets.
+- Confirm the private half of the pinned `flint-release-1` key is stored
+  offline (or in the protected `update-signing` environment) and matches the
+  public key in `core/update_keys.py`.
+- Confirm the `update-signing` environment has required reviewers; the API
+  still reports no reviewer protection rule (see the note in step 3).
+- Run a real tag release and verify the signed manifest assets are attached.
 - Optionally Authenticode-sign `flint.exe` as well.
 
-Until all of these exist, the updater is correctly non-functional and
-fails closed.
+Until the pinned key and the tag release are verified end to end, the
+updater remains untrusted and fails closed.

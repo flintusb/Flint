@@ -45,6 +45,17 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+      - name: Verify tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = python -c "from core.version import APP_VERSION; print(APP_VERSION)"
+          if ($LASTEXITCODE -ne 0) { throw 'could not read APP_VERSION' }
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "tag $env:GITHUB_REF_NAME does not match APP_VERSION v$version"
+          }
+          Write-Host "tag $env:GITHUB_REF_NAME matches APP_VERSION v$version"
+
   # ---------------------------------------------------------------------------
   # Build: exe + sdist + wheels (parallel)
   # ---------------------------------------------------------------------------
@@ -79,32 +90,33 @@ jobs:
       - name: Verify native writer is packaged
         run: python tools/verify_frozen_native.py build/flint/Analysis-00.toc build/flint/PKG-00.toc
 
-      - name: Sign executable
-        if: ${{ env.WINDOWS_SIGNING_PFX != '' && env.WINDOWS_SIGNING_PASSWORD != '' }}
+      - name: Sign executable (optional)
         shell: pwsh
         env:
           WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
           WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
         run: |
+          if (-not $env:WINDOWS_SIGNING_PFX -or -not $env:WINDOWS_SIGNING_PASSWORD) {
+            Write-Host "::warning::Code signing skipped - set WINDOWS_SIGNING_PFX and WINDOWS_SIGNING_PASSWORD to sign the executable."
+            exit 0
+          }
+          $cert = $null
           $pfx = Join-Path $env:RUNNER_TEMP 'flint-signing.pfx'
-          [System.IO.File]::WriteAllBytes($pfx, [System.Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX))
-          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString $env:WINDOWS_SIGNING_PASSWORD -AsPlainText -Force)
-          Write-Host "Imported signing certificate: $($cert.Thumbprint)"
-          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $signtool) { throw 'signtool.exe not found in Windows SDK' }
-          & $signtool sign /fd SHA256 /a /f $pfx /p $env:WINDOWS_SIGNING_PASSWORD dist\flint.exe
-          if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
-          Remove-Item $pfx -Force
-          Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force
-          Write-Host 'flint.exe signed successfully'
-
-      - name: Signing skipped (no signing secrets)
-        if: ${{ env.WINDOWS_SIGNING_PFX == '' || env.WINDOWS_SIGNING_PASSWORD == '' }}
-        env:
-          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
-          WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
-        run: |
-          echo "::warning::Code signing skipped - set WINDOWS_SIGNING_PFX and WINDOWS_SIGNING_PASSWORD to sign the executable."
+          try {
+            [System.IO.File]::WriteAllBytes($pfx, [System.Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX))
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString $env:WINDOWS_SIGNING_PASSWORD -AsPlainText -Force)
+            Write-Host "Imported signing certificate: $($cert.Thumbprint)"
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found in Windows SDK' }
+            & $signtool sign /fd SHA256 /a /f $pfx /p $env:WINDOWS_SIGNING_PASSWORD dist\flint.exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+            Write-Host 'flint.exe signed successfully'
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+            if ($cert) {
+              Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
+            }
+          }
 
       - name: Compute SHA256 checksum
         id: checksum
@@ -135,6 +147,7 @@ jobs:
         with:
           name: flint-dist
           path: dist/
+          if-no-files-found: error
 
   # Signs flint-update.json with the key held by the protected update-signing
   # environment. Runs after build-exe so the manifest covers the final,
@@ -142,6 +155,7 @@ jobs:
   sign-manifest:
     name: Sign update manifest
     needs: build-exe
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     environment: update-signing
     permissions:
@@ -165,12 +179,12 @@ jobs:
           FLINT_UPDATE_KEY_ID: ${{ secrets.FLINT_UPDATE_KEY_ID }}
         run: |
           if (-not $env:GITHUB_REF.StartsWith('refs/tags/')) {
-            Write-Host "::warning::Update manifest signing skipped - not a tag build."
-            exit 0
+            Write-Host "::error::Update manifest signing only runs on tag builds."
+            exit 1
           }
           if (-not $env:FLINT_UPDATE_SIGNING_KEY -or -not $env:FLINT_UPDATE_KEY_ID) {
-            Write-Host "::warning::Update manifest signing skipped - the update-signing environment has no key."
-            exit 0
+            Write-Host "::error::Update manifest signing requires FLINT_UPDATE_SIGNING_KEY and FLINT_UPDATE_KEY_ID in the update-signing environment."
+            exit 1
           }
           # The key is written to a runner-temp file, used, and deleted.
           # It is never printed and never included in an artifact.
@@ -202,7 +216,7 @@ jobs:
           path: |
             dist/flint-update.json
             dist/flint-update.json.sig
-          if-no-files-found: warn
+          if-no-files-found: error
 
   build-sdist:
     name: Build sdist
@@ -226,6 +240,7 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+          if-no-files-found: error
 
   build-wheels:
     name: Build wheels
@@ -251,6 +266,7 @@ jobs:
         with:
           name: wheels
           path: wheelhouse/*.whl
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------------
   # Smoke test: pip install + flint --version
@@ -276,16 +292,28 @@ jobs:
       - name: Install wheel in fresh venv and smoke test
         shell: pwsh
         run: |
+          $version = python -c "from core.version import APP_VERSION; print(APP_VERSION)"
+          if ($LASTEXITCODE -ne 0) { throw 'version check failed' }
+          Write-Host "Expected version: $version"
+
           python -m venv .venv
           .\.venv\Scripts\Activate.ps1
-          pip install --find-links=dist flint-usb
 
-          $version = python -c "from core.version import APP_VERSION; print(APP_VERSION)"
-          Write-Host "Installed version: $version"
-          if ($LASTEXITCODE -ne 0) { throw "version check failed" }
+          # Select the local wheel for this interpreter; never fall back to
+          # whatever version PyPI happens to have.
+          python -m pip download --no-index --no-deps --find-links=dist --dest wheelhouse "flint-usb==$version"
+          if ($LASTEXITCODE -ne 0) { throw "could not select a local wheel for $version" }
+          $wheel = Get-ChildItem wheelhouse\*.whl | Select-Object -First 1
+          if (-not $wheel) { throw "no compatible local wheel for $version" }
+          pip install $wheel.FullName
+          if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
-          flint --version
+          $output = (flint --version | Out-String)
           if ($LASTEXITCODE -ne 0) { throw "flint --version failed" }
+          Write-Host $output
+          if ($output -notmatch [regex]::Escape($version)) {
+            throw "installed flint does not report $version"
+          }
 
           Write-Host "Smoke test passed"
 
@@ -295,6 +323,7 @@ jobs:
   publish-github:
     name: GitHub Release
     needs: [build-exe, smoke-test, sign-manifest]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -309,7 +338,6 @@ jobs:
         with:
           name: flint-update-manifest
           path: dist/
-        continue-on-error: true
 
       - name: Extract version from tag
         id: version
@@ -373,7 +401,8 @@ jobs:
 
   publish-pypi:
     name: PyPI
-    needs: [build-sdist, build-wheels, smoke-test]
+    needs: [build-exe, sign-manifest, build-sdist, build-wheels, smoke-test]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

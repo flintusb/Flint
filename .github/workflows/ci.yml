@@ -66,6 +66,18 @@ jobs:
       - name: Verify native writer is packaged
         run: |
           python tools/verify_frozen_native.py build/flint/Analysis-00.toc build/flint/PKG-00.toc
+      - name: Smoke test built executable
+        shell: pwsh
+        run: |
+          # 'launch' opens the GUI: a bare flint.exe in a console prints the
+          # CLI overview and exits, which is not a liveness test.
+          $p = Start-Process -FilePath (Join-Path $pwd 'dist\flint.exe') -ArgumentList 'launch' -PassThru
+          Start-Sleep -Seconds 12
+          if ($p.HasExited) {
+            throw "flint.exe exited during smoke test (exit code $($p.ExitCode))"
+          }
+          Stop-Process -Id $p.Id -Force
+          Write-Host 'flint.exe started and stayed alive; smoke test passed'
       - uses: actions/upload-artifact@v4
         with:
           name: flint-exe

@@ -13,7 +13,8 @@ Run from the repository root, for example::
     python scripts/update_signing.py release --exe dist/flint.exe `
         --tag v2.1.8 --key-id flint-release-1 --key-file C:\\keys\\flint.key
 
-Subcommands: ``build``, ``sign``, ``release``, ``public``, ``verify``.
+Subcommands: ``build``, ``sign``, ``release``, ``public``, ``verify``,
+``selfcheck``.
 """
 
 from __future__ import annotations
