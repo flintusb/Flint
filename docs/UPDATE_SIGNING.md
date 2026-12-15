@@ -132,9 +132,10 @@ uses it, and deletes it in a `finally` block; it is never echoed.
    pinned in `core/update_keys.py`. The key file is deleted in `finally`.
    The signed files are uploaded as the `flint-update-manifest` artifact.
 3. The GitHub Release job downloads and attaches `flint-update.json` and
-   `flint-update.json.sig` unconditionally. Missing signing secrets fail the
-   `sign-manifest` job, and a missing manifest artifact fails the release
-   job, so the release is not published without a manifest. The in-app
+   `flint-update.json.sig` unconditionally, creates the release as a draft,
+   and publishes it only after every asset upload succeeds. Missing signing
+   secrets fail the `sign-manifest` job, and a failed upload leaves the
+   release as a draft rather than a visible incomplete release. The in-app
    updater refuses any release that lacks a valid signed manifest (manual
    download still works).
 

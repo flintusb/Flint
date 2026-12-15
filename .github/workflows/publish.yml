@@ -378,8 +378,14 @@ jobs:
             dist/flint-update.json
             dist/flint-update.json.sig
           fail_on_unmatched_files: true
-          draft: false
+          draft: true
           prerelease: false
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "${{ steps.version.outputs.tag }}" --draft=false --latest
 
   publish-pypi:
     name: PyPI
