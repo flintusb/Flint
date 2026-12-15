@@ -14,12 +14,12 @@ Manifest (canonical JSON, UTF-8, sorted keys, no whitespace)::
 Signature asset: base64 of an RSA PKCS#1 v1.5 SHA-256 signature over the
 canonical manifest bytes.
 
-The client ships only public keys.  ``UPDATE_PUBLIC_KEYS`` is empty until
-real release signing infrastructure exists: with no key, updates are
-refused (fail closed) instead of falling back to an unauthenticated
-download.  A test key must never be added to that map - key rotation is a
-release that adds the new ``key_id``; revocation is a release that removes
-the old one.
+The client ships only public keys.  ``UPDATE_PUBLIC_KEYS`` pins the
+production release key(s): when the registry is empty, or a manifest names
+a key that is not listed there, updates are refused (fail closed) instead
+of falling back to an unauthenticated download.  A test key must never be
+added to that map - key rotation is a release that adds the new ``key_id``;
+revocation is a release that removes the old one.
 """
 
 from __future__ import annotations
