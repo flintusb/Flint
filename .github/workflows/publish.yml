@@ -6,9 +6,8 @@ on:
       - 'v*'
   workflow_dispatch:
 
-permissions:
-  contents: write
-  id-token: write
+# Each job declares its own least-privilege permissions.
+permissions: {}
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -378,6 +377,7 @@ jobs:
             dist/flint.exe.sha256
             dist/flint-update.json
             dist/flint-update.json.sig
+          fail_on_unmatched_files: true
           draft: false
           prerelease: false
 
