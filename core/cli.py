@@ -698,7 +698,29 @@ _ELEVATION_PROMPT_TIMEOUT_SECONDS = 60.0
 _ELEVATION_POLL_SECONDS = 0.1
 #: The elevated child writes "started <pid>" / "exited <rc>" here so the
 #: parent can distinguish an unanswered UAC prompt from a long-running write.
-_ELEVATION_STATUS_ENV = "FLINT_ELEVATION_STATUS"
+_ELEVATION_STATUS_ARG = "--elevation-status"
+#: ``Start-Process -Verb RunAs`` cannot be combined with
+#: ``-RedirectStandardOutput``/``-RedirectStandardError`` (mutually
+#: exclusive parameter sets on Windows PowerShell 5.1).  The paths also
+#: travel as arguments because the elevation broker is not required to
+#: preserve this process's environment block.
+_ELEVATION_STDOUT_ARG = "--elevation-stdout"
+_ELEVATION_STDERR_ARG = "--elevation-stderr"
+_ELEVATION_PATH_ARGS = {
+    _ELEVATION_STATUS_ARG: "status",
+    _ELEVATION_STDOUT_ARG: "stdout",
+    _ELEVATION_STDERR_ARG: "stderr",
+}
+#: Resolve Windows PowerShell by full path: a bare ``powershell`` is
+#: searched in the current directory and PATH before System32, so a planted
+#: executable next to flint could run instead of the relay.
+_POWERSHELL = os.path.join(
+    os.environ.get("SystemRoot", r"C:\Windows"),
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+)
 
 
 def _ps_quote(value: str) -> str:
@@ -709,21 +731,119 @@ def _ps_quote(value: str) -> str:
 def _run_elevated_relaunch(ps: str) -> subprocess.Popen[str]:
     """Start the PowerShell UAC relay without a whole-operation timeout."""
     return subprocess.Popen(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+        [_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", ps],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
     )
 
 
-def _elevation_status_begin() -> str | None:
+def _attach_text_stream(stream: int) -> None:
+    """Give a windowed child a writable text stream on *stream*.
+
+    The frozen build is windowed, so ``sys.stdout``/``sys.stderr`` can be
+    ``None`` even after the descriptor is redirected.  Attach wrappers in
+    that case; otherwise :func:`_ensure_cli_stdio` would replace them with
+    ``CONOUT$`` (or leave ``print`` with no stream at all).
+    """
+    current = sys.stdout if stream == 1 else sys.stderr
+    if current is not None:
+        try:
+            current.fileno()
+            return
+        except (OSError, ValueError):
+            pass
+    try:
+        wrapper = open(  # noqa: SIM115
+            stream,
+            "w",
+            encoding="utf-8",
+            errors="replace",
+            closefd=False,
+        )
+    except OSError:
+        return
+    if stream == 1:
+        sys.stdout = wrapper
+    else:
+        sys.stderr = wrapper
+
+
+def _redirect_elevated_output(
+    stdout_path: str | None, stderr_path: str | None
+) -> None:
+    """Point this elevated child's stdout/stderr at the parent's files.
+
+    ``Start-Process -Verb RunAs`` rejects the ``-RedirectStandard*``
+    parameters on Windows PowerShell 5.1 ("Parameter set cannot be
+    resolved"), so the parent passes the paths as arguments and the child
+    performs the redirection itself.
+    """
+    targets: list[tuple[str, int]] = []
+    if stdout_path:
+        targets.append((stdout_path, 1))
+    if stderr_path:
+        targets.append((stderr_path, 2))
+    if not targets:
+        return
+    for stream_obj in (sys.stdout, sys.stderr):
+        try:
+            if stream_obj is not None:
+                stream_obj.flush()
+        except (OSError, ValueError):
+            pass
+    for path, stream in targets:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError:
+            logger.warning("could not open elevation output %s", path)
+            continue
+        try:
+            os.dup2(fd, stream)
+            if hasattr(os, "setmode"):
+                # Keep the CRT from translating the already-CRLF text again.
+                os.setmode(stream, os.O_BINARY)
+            _attach_text_stream(stream)
+        except OSError:
+            logger.warning("could not redirect elevation stream %d", stream)
+        finally:
+            if fd != stream:
+                os.close(fd)
+
+
+def _consume_elevation_args(argv: list[str]) -> dict[str, str]:
+    """Strip the relay's internal flags from *argv* and return their paths.
+
+    The flags are only ever added by :func:`ensure_elevated`.  Removing them
+    here keeps them out of command parsing, help output and any child that
+    copies ``sys.argv``.
+    """
+    paths: dict[str, str] = {}
+    cleaned: list[str] = []
+    index = 0
+    while index < len(argv):
+        key = _ELEVATION_PATH_ARGS.get(argv[index])
+        if key is not None and index + 1 < len(argv):
+            paths[key] = argv[index + 1]
+            index += 2
+            continue
+        cleaned.append(argv[index])
+        index += 1
+    argv[:] = cleaned
+    return paths
+
+
+def _elevation_status_begin(status_path: str | None = None) -> str | None:
     """Publish this process's PID to the parent relay, when asked to.
 
-    The parent sets ``FLINT_ELEVATION_STATUS`` before starting the elevated
-    child.  Consuming (popping) it here also keeps grandchildren from
-    overwriting the file.
+    The parent passes ``--elevation-status`` to the elevated child.  The
+    path is consumed by :func:`main` before command dispatch, so it can
+    never be mistaken for a command argument or leak into a grandchild.
     """
-    path = os.environ.pop(_ELEVATION_STATUS_ENV, None)
+    path = status_path
     if not path:
         return None
     try:
@@ -802,7 +922,19 @@ def _elevated_child_running(pid: int) -> bool:
         return False
     try:
         kernel32 = ctypes.windll.kernel32
+        # Handles are pointer-sized. Without argtypes every call below
+        # truncates them to a C int, so a 64-bit handle can be closed under
+        # the wrong value while the real one leaks.
+        kernel32.OpenProcess.argtypes = [
+            ctypes.c_uint32,  # dwDesiredAccess
+            ctypes.c_int,  # bInheritHandle
+            ctypes.c_uint32,  # dwProcessId
+        ]
         kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
         handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
         if not handle:
             return False
@@ -865,32 +997,41 @@ def ensure_elevated(argv: list[str]) -> int | None:
     # it directly; otherwise wrap in python.exe (dev mode).
     if argv[0].lower().endswith(".exe") and os.path.isfile(argv[0]):
         exe = argv[0]
-        args_list = argv[1:]
+        args_list = list(argv[1:])
     else:
         exe = sys.executable
-        args_list = argv
+        args_list = list(argv)
+    tmp = tempfile.mkdtemp(prefix="flint-elev-")
+    out_file = os.path.join(tmp, "stdout.txt")
+    err_file = os.path.join(tmp, "stderr.txt")
+    status_file = os.path.join(tmp, "status.txt")
+    # Paths travel as ordinary arguments: -Verb RunAs cannot redirect the
+    # child's handles, and the elevation broker is not required to preserve
+    # this process's environment block.
+    child_args = [
+        *args_list,
+        _ELEVATION_STATUS_ARG,
+        status_file,
+        _ELEVATION_STDOUT_ARG,
+        out_file,
+        _ELEVATION_STDERR_ARG,
+        err_file,
+    ]
     # Build the child's command line with the Windows (MSVCRT) quoting rules
     # and hand it to Start-Process as ONE verbatim string. Wrapping every
     # argument in PowerShell single quotes used to pass the quote characters
     # through to the child, where only double quotes are special: `flint
     # flash` arrived as `"'flash'"` and paths with spaces split apart.
-    ps_args = subprocess.list2cmdline([str(arg) for arg in args_list])
-    tmp = tempfile.mkdtemp(prefix="flint-elev-")
-    out_file = os.path.join(tmp, "stdout.txt")
-    err_file = os.path.join(tmp, "stderr.txt")
-    status_file = os.path.join(tmp, "status.txt")
+    ps_args = subprocess.list2cmdline([str(arg) for arg in child_args])
     stdout_text = ""
     stderr_text = ""
     try:
         ps = (
             "$ErrorActionPreference = 'Stop'; "
             "try { "
-            f"$env:{_ELEVATION_STATUS_ENV} = {_ps_quote(status_file)}; "
             f"$p = Start-Process -FilePath {_ps_quote(exe)} "
             f"-ArgumentList {_ps_quote(ps_args)} "
-            f"-Verb RunAs -Wait -PassThru "
-            f"-RedirectStandardOutput {_ps_quote(out_file)} "
-            f"-RedirectStandardError {_ps_quote(err_file)}; "
+            f"-Verb RunAs -Wait -PassThru; "
             "exit $p.ExitCode "
             "} catch { exit 255 }"
         )
@@ -1685,7 +1826,7 @@ def _copy_to_clipboard(text: str) -> None:
     """
     try:
         subprocess.run(
-            ["powershell", "-NoProfile", "-Command", f"Set-Clipboard -Value '{text.replace(chr(39), chr(39)*2)}'"],
+            [_POWERSHELL, "-NoProfile", "-Command", f"Set-Clipboard -Value '{text.replace(chr(39), chr(39)*2)}'"],
             capture_output=True,
             check=False,
             timeout=15,
@@ -3734,10 +3875,19 @@ def main(argv: list[str] | None = None) -> int:
     The elevated child reports ``started <pid>`` before doing any work and
     ``exited <rc>`` when it finishes.  That lets the parent bound only the
     UAC prompt while still waiting indefinitely for a long write.
+
+    The relay's internal path flags are consumed before dispatch so they
+    never appear in help, parsing or a grandchild's ``sys.argv``.
     """
-    status_path = _elevation_status_begin()
+    explicit_argv = argv is not None
+    args = list(sys.argv[1:] if argv is None else argv)
+    relay = _consume_elevation_args(args)
+    if not explicit_argv:
+        sys.argv = [sys.argv[0], *args]
+    _redirect_elevated_output(relay.get("stdout"), relay.get("stderr"))
+    status_path = _elevation_status_begin(relay.get("status"))
     try:
-        rc = _main(argv)
+        rc = _main(args)
     except BaseException:
         _elevation_status_end(status_path, EXIT_FAIL)
         raise

@@ -4,7 +4,9 @@
 
 import json
 import os
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -2349,6 +2351,14 @@ def test_elevated_relay_has_no_operation_timeout(monkeypatch):
     result = cli._run_elevated_relaunch("echo ok")
 
     assert result is sentinel
+    assert seen["args"] == [
+        cli._POWERSHELL,
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "echo ok",
+    ]
+    assert os.path.isabs(cli._POWERSHELL)
     assert "timeout" not in seen["kwargs"]
     assert seen["kwargs"]["stdout"] == cli.subprocess.DEVNULL
 
@@ -2453,6 +2463,37 @@ def test_ensure_elevated_waits_for_a_child_started_at_the_timeout(
     assert waited == [4321]
 
 
+def test_elevated_child_running_keeps_the_full_64bit_handle(monkeypatch):
+    """P3: default c_int prototypes truncate pointer-sized process handles."""
+    handle = 0x1_0000_002A
+    seen: dict[str, object] = {}
+
+    def _open_process(access, inherit, pid):
+        seen["open"] = (access, inherit, pid)
+        return handle
+
+    def _wait(h, timeout):
+        seen["wait"] = (h, timeout)
+        return 0x102  # WAIT_TIMEOUT: the process object is not signalled
+
+    def _close(h):
+        seen["close"] = h
+        return 1
+
+    monkeypatch.setattr(
+        cli.ctypes.windll.kernel32, "OpenProcess", _open_process
+    )
+    monkeypatch.setattr(
+        cli.ctypes.windll.kernel32, "WaitForSingleObject", _wait
+    )
+    monkeypatch.setattr(cli.ctypes.windll.kernel32, "CloseHandle", _close)
+
+    assert cli._elevated_child_running(4321) is True
+    assert seen["open"] == (0x00100000, False, 4321)
+    assert seen["wait"] == (handle, 0)
+    assert seen["close"] == handle
+
+
 def _argument_string_from_relay(ps: str) -> str:
     """Extract and unquote the Start-Process -ArgumentList literal."""
     marker = "-ArgumentList "
@@ -2535,7 +2576,15 @@ def test_elevated_child_receives_the_same_argument_vector(
     argv = [sys.executable, *args]
     assert cli.ensure_elevated(argv) == cli.EXIT_OK
     cmdline = _argument_string_from_relay(captured[0])
-    assert _parse_windows_command_line(cmdline) == args
+    parsed = _parse_windows_command_line(cmdline)
+    assert parsed[: len(args)] == args
+    relay = parsed[len(args) :]
+    assert relay[0::2] == [
+        cli._ELEVATION_STATUS_ARG,
+        cli._ELEVATION_STDOUT_ARG,
+        cli._ELEVATION_STDERR_ARG,
+    ]
+    assert all(os.path.isabs(path) for path in relay[1::2])
 
 
 def test_elevated_arguments_do_not_carry_powershell_quotes(
@@ -2562,18 +2611,16 @@ def test_elevated_arguments_do_not_carry_powershell_quotes(
     parsed = _parse_windows_command_line(
         _argument_string_from_relay(captured[0])
     )
-    assert parsed == ["flash", "--image", "x.iso"]
+    assert parsed[:3] == ["flash", "--image", "x.iso"]
     assert all(not arg.startswith("'") for arg in parsed)
 
 
-def test_elevation_status_protocol_round_trip(tmp_path, monkeypatch):
+def test_elevation_status_protocol_round_trip(tmp_path):
     """The elevated child advertises its PID and final exit code."""
     status = tmp_path / "status.txt"
-    monkeypatch.setenv(cli._ELEVATION_STATUS_ENV, str(status))
 
-    claimed = cli._elevation_status_begin()
+    claimed = cli._elevation_status_begin(str(status))
     assert claimed == str(status)
-    assert cli._ELEVATION_STATUS_ENV not in os.environ
     cli._elevation_status_end(claimed, cli.EXIT_USAGE)
 
     started, pid, rc = cli._read_elevation_status(str(status))
@@ -2582,16 +2629,155 @@ def test_elevation_status_protocol_round_trip(tmp_path, monkeypatch):
     assert rc == cli.EXIT_USAGE
 
 
-def test_main_reports_status_to_the_waiting_parent(tmp_path, monkeypatch):
-    status = tmp_path / "status.txt"
-    monkeypatch.setenv(cli._ELEVATION_STATUS_ENV, str(status))
+def test_elevation_relay_avoids_incompatible_start_process_redirects(
+    monkeypatch,
+):
+    """Start-Process -Verb RunAs rejects -RedirectStandard* on PS 5.1."""
+    proc = _FakeElevationProc()
+    captured: list[str] = []
+    monkeypatch.setattr(cli, "ensure_elevated", _REAL_ENSURE_ELEVATED)
+    monkeypatch.setattr(
+        cli.ctypes.windll.shell32, "IsUserAnAdmin", lambda: False
+    )
+    monkeypatch.setattr(
+        cli, "_run_elevated_relaunch", lambda ps: captured.append(ps) or proc
+    )
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        cli, "_read_elevation_status", lambda path: (True, 4321, 0)
+    )
+    monkeypatch.setattr(
+        cli, "_wait_for_elevated_child", lambda *a: (0, 0)
+    )
 
-    assert cli.main(["--version"]) == cli.EXIT_OK
+    assert cli.ensure_elevated([sys.executable, "flash"]) == cli.EXIT_OK
+    ps = captured[0]
+    assert "-RedirectStandardOutput" not in ps
+    assert "-RedirectStandardError" not in ps
+    parsed = _parse_windows_command_line(_argument_string_from_relay(ps))
+    assert parsed[:1] == ["flash"]
+    assert parsed[1::2] == [
+        cli._ELEVATION_STATUS_ARG,
+        cli._ELEVATION_STDOUT_ARG,
+        cli._ELEVATION_STDERR_ARG,
+    ]
+    assert all(os.path.isabs(path) for path in parsed[2::2])
+
+
+def test_elevated_child_redirects_its_own_output(tmp_path):
+    """The child writes both streams to the paths the parent handed down."""
+    out = tmp_path / "stdout.txt"
+    err = tmp_path / "stderr.txt"
+    status = tmp_path / "status.txt"
+    code = (
+        "import sys\n"
+        "from core import cli\n"
+        "sys.exit(cli.main(sys.argv[1:]))\n"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            code,
+            "--version",
+            cli._ELEVATION_STATUS_ARG,
+            str(status),
+            cli._ELEVATION_STDOUT_ARG,
+            str(out),
+            cli._ELEVATION_STDERR_ARG,
+            str(err),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert result.stderr == ""
+    text = out.read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert "Flint" in text
+    assert "RESULT ok" in text
+    started, pid, rc = cli._read_elevation_status(str(status))
+    assert started
+    assert pid != os.getpid()
+    assert rc == cli.EXIT_OK
+
+
+def test_frozen_windowed_child_attaches_to_the_redirected_file(tmp_path):
+    """A windowed child has sys.stdout=None; the wrapper must use the file.
+
+    This is the path PyInstaller's ``console=False`` build takes: the
+    descriptor is redirected by the child itself, but no text stream exists
+    until :func:`_attach_text_stream` wraps it.
+    """
+    target = tmp_path / "stdout.txt"
+    code = (
+        "import os, sys\n"
+        "from core import cli\n"
+        "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "os.dup2(fd, 1)\n"
+        "os.close(fd)\n"
+        "sys.stdout = None\n"
+        "cli._attach_text_stream(1)\n"
+        "assert sys.stdout is not None\n"
+        "print('windowed child line')\n"
+        "sys.stdout.flush()\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(target)],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    text = target.read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert text == "windowed child line\n"
+
+
+def test_main_reports_status_to_the_waiting_parent(tmp_path):
+    status = tmp_path / "status.txt"
+
+    assert (
+        cli.main(["--version", cli._ELEVATION_STATUS_ARG, str(status)])
+        == cli.EXIT_OK
+    )
 
     started, pid, rc = cli._read_elevation_status(str(status))
     assert started
     assert pid == os.getpid()
     assert rc == cli.EXIT_OK
+
+
+def test_relay_flags_are_not_visible_to_dispatch(monkeypatch, tmp_path):
+    """The internal path flags must never reach command parsing."""
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        cli, "_main", lambda argv: seen.append(argv) or cli.EXIT_OK
+    )
+    status = tmp_path / "status.txt"
+
+    rc = cli.main(
+        [
+            "flash",
+            "--image",
+            "x.iso",
+            cli._ELEVATION_STATUS_ARG,
+            str(status),
+        ]
+    )
+
+    assert rc == cli.EXIT_OK
+    assert seen == [["flash", "--image", "x.iso"]]
+    assert cli._read_elevation_status(str(status))[0]
 
 
 def test_flash_resume_documents_job_manifest(capsys):
