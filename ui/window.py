@@ -211,6 +211,27 @@ class _WritePlan:
 _QUEUE_INLINE_DETECT_BYTES = 8 * 1024 * 1024
 
 
+def _com_vtable(
+    ptr: ctypes.c_void_p,
+) -> Any | None:
+    """Return the vtable of a COM interface pointer.
+
+    A COM interface pointer points at an object whose **first field** is a
+    pointer to the vtable.  Indexing the object itself (rather than the
+    vtable it points to) reads unrelated object fields; at slot 10 it reads
+    one element past a small object allocation (RR-04).
+    """
+    try:
+        vtable_ptr = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
+    except (TypeError, ValueError):
+        return None
+    if not vtable_ptr:
+        return None
+    return ctypes.cast(
+        vtable_ptr, ctypes.POINTER(ctypes.c_void_p)
+    )
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -2322,6 +2343,8 @@ class MainWindow(QMainWindow):
     def _init_taskbar(self) -> None:
         if self._tb is not None:
             return
+        ptr = ctypes.c_void_p()
+        release = None
         try:
             ole32 = ctypes.windll.ole32
             guid = ctypes.c_ubyte * 16
@@ -2330,19 +2353,20 @@ class MainWindow(QMainWindow):
             # S_OK and S_FALSE both require a matching CoUninitialize.
             if ole32.CoInitialize(None) in (0, 1):
                 self._tb_com = True
-            ole32.CLSIDFromString(
+            if ole32.CLSIDFromString(
                 ctypes.c_wchar_p(
                     "{56FDF344-FD6D-11D0-958A-006097C9A090}"
                 ),
                 ctypes.byref(clsid),
-            )
-            ole32.IIDFromString(
+            ) != 0:
+                return
+            if ole32.IIDFromString(
                 ctypes.c_wchar_p(
                     "{EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}"
                 ),
                 ctypes.byref(iid),
-            )
-            ptr = ctypes.c_void_p()
+            ) != 0:
+                return
             hr = ole32.CoCreateInstance(
                 ctypes.byref(clsid),
                 None,
@@ -2352,15 +2376,14 @@ class MainWindow(QMainWindow):
             )
             if hr != 0 or not ptr.value:
                 return
-            vtbl = ctypes.cast(
-                ptr, ctypes.POINTER(ctypes.c_void_p)
-            )
+            vtable = _com_vtable(ptr)
+            if vtable is None:
+                return
 
             def _vfn(index: int, *argtypes: Any) -> Any | None:
-                # Indexing the vtable pointer yields the raw slot address as
-                # an int (it is POINTER(c_void_p)); c_void_p instances are
-                # returned only by functions, not by pointer indexing.
-                slot = vtbl[index]
+                # Read the function pointer from the vtable, not from the
+                # object: the object's fields are implementation data.
+                slot = vtable[index]
                 if not slot:
                     return None
                 return ctypes.WINFUNCTYPE(ctypes.HRESULT, *argtypes)(int(slot))
@@ -2386,7 +2409,6 @@ class MainWindow(QMainWindow):
                 return
             if init(ptr) != 0:
                 # HrInit failed: release the object rather than leaking it.
-                release(ptr)
                 return
             self._tb = (ptr, set_value, set_state)
             self._tb_release = release
@@ -2395,8 +2417,16 @@ class MainWindow(QMainWindow):
             self._tb = None
         finally:
             if self._tb is None:
-                # Failed part-way: release the COM pointer (if any) and
-                # balance the CoInitialize above instead of leaking both.
+                # Failed part-way after CoCreateInstance: release the COM
+                # object here, while the vtable is still valid. Then balance
+                # CoInitialize (if we own it) instead of leaking both.
+                if ptr.value and release is not None:
+                    try:
+                        release(ptr)
+                    except Exception:
+                        logger.exception(
+                            "failed to release partial taskbar COM object"
+                        )
                 self._release_taskbar()
 
     def _release_taskbar(self) -> None:
