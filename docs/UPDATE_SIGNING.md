@@ -181,3 +181,27 @@ python scripts/update_signing.py release `
 Until the pinned key and the tag release are verified end to end, the
 updater remains untrusted and fails closed. Local self-checks do not count as
 production signing validation.
+
+## 8. Solo-maintainer repository controls
+
+Repository and tag rulesets do not require a second person: a repository
+administrator can create them without a reviewer. The safest practical
+configuration for the current single-maintainer setup is:
+
+- **Tag ruleset** targeting `v*`: restrict deletions and block force pushes,
+  with no bypass actor. Published release tags then cannot be moved or
+  deleted silently.
+- **Branch ruleset** targeting `master`: restrict deletions and block force
+  pushes. If pull requests are used, require the `test-windows` status check;
+  do not require an approving review, because a solo maintainer cannot
+  approve their own pull request.
+- **Environment deployment policy**: restrict `update-signing` and `pypi` to
+  tags matching `v*`, and keep `can_admins_bypass` false where available.
+  This does not replace a reviewer, but it limits which refs can consume the
+  signing key or publish a package.
+- **Action pinning**: pin third-party actions (`softprops/action-gh-release`,
+  `pypa/cibuildwheel`, `pypa/gh-action-pypi-publish`) to full commit SHAs.
+  Official `actions/*` and `pypa/*` tags should be reviewed when they move.
+
+These are recommendations only; this repository's settings, environments and
+secrets were not changed by the audit.
