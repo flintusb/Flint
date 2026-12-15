@@ -14,6 +14,9 @@ hidden = [
     "pythoncom",
     "pywintypes",
     "psutil",
+    # core.decompress imports zstandard lazily for .zst images.  Keep it
+    # explicit so a frozen build cannot silently drop the advertised format.
+    "zstandard",
 ]
 # Include the native writer only if it was compiled.  setuptools emits an
 # ABI-tagged filename (for example _native_writer.cp311-win_amd64.pyd), so a

@@ -5,6 +5,8 @@ PyQt6==6.11.0
 psutil==7.2.2
 pywin32==312
 wmi==1.5.1
+# zstandard 0.26 dropped cp310 wheels; keep 0.25 while Python 3.10 is supported.
+zstandard==0.25.0
 
 # Optional, build only: `pip install wheel setuptools` to compile the native
 # writer extension (core/_native_writer.c, see setup.py). Without it, writes

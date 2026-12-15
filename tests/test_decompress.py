@@ -242,6 +242,40 @@ def test_payload_size_uses_the_zip_entry_that_will_be_extracted(tmp_path):
     assert dc.payload_size(str(archive)) == 7_000
 
 
+def test_zstandard_is_declared_for_pip_and_frozen_builds():
+    """The .zst path imports zstandard lazily, so a missing dependency would
+    only fail at runtime.  Pin it in both dependency manifests and the
+    PyInstaller hiddenimports so pip and portable builds ship it."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    with open(os.path.join(root, "requirements.txt"), encoding="utf-8") as fh:
+        requirements = fh.read()
+    assert any(
+        line.strip().startswith("zstandard==")
+        for line in requirements.splitlines()
+    )
+
+    with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as fh:
+        pyproject = fh.read()
+    assert '"zstandard' in pyproject
+
+    with open(os.path.join(root, "flint.spec"), encoding="utf-8") as fh:
+        spec = fh.read()
+    assert '"zstandard"' in spec
+
+
+def test_decompress_zst_roundtrip(tmp_path):
+    """The declared zstandard dependency must decompress a real .zst image."""
+    import zstandard
+
+    data = b"flint zstd image payload " * 64
+    archive = tmp_path / "payload.img.zst"
+    archive.write_bytes(zstandard.ZstdCompressor().compress(data))
+
+    with decompress_image(str(archive)) as result, open(result, "rb") as fh:
+        assert fh.read() == data
+
+
 def test_payload_size_parses_a_zstd_frame_without_the_optional_package(
     tmp_path,
 ):
