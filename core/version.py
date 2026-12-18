@@ -6,7 +6,7 @@ Keep in sync with ``version_info.txt`` (PyInstaller metadata) and
 
 import itertools
 
-APP_VERSION = "2.1.8"
+APP_VERSION = "2.1.9"
 
 
 def compare_version(current: str, latest: str) -> int:

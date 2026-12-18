@@ -15,7 +15,7 @@ are in `core/update_keys.py`. The client contains **public keys only**.
 `flint-update.json` is canonical JSON (sorted keys, no whitespace):
 
 ```json
-{"alg":"rsa-sha256","asset":"flint.exe","key_id":"flint-release-1","length":<exact byte length>,"sha256":"<64 hex>","tag":"v2.1.8"}
+{"alg":"rsa-sha256","asset":"flint.exe","key_id":"flint-release-1","length":<exact byte length>,"sha256":"<64 hex>","tag":"v2.1.9"}
 ```
 
 `length` must be the exact byte length of the executable being signed; it is

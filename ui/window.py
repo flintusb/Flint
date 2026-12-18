@@ -533,8 +533,8 @@ class MainWindow(QMainWindow):
                         "1) Pick an image\n"
                         "2) Choose a target drive\n"
                         "3) Flash and optionally verify\n\n"
-                        "Dangerous actions (wipe/flash) require typed "
-                        "confirmation."
+                        "Flashing shows the full target identity once before "
+                        "it starts. Wipe and clone require typed confirmation."
                     ),
                     check="Don't show this again",
                     check_default=True,
@@ -852,8 +852,8 @@ class MainWindow(QMainWindow):
                 action = menu.addAction(label)
                 assert action is not None
                 if serial:
-                    # The typed destructive confirmation needs the full
-                    # serial; the picker is where the target is identified.
+                    # Keep the full serial available here so two identical
+                    # sticks can be told apart before a destructive action.
                     action.setToolTip(f"S/N {serial}")
                 action.setCheckable(True)
                 action.setChecked(
@@ -1043,8 +1043,8 @@ class MainWindow(QMainWindow):
             self._drive_sub.setText(sub)
             detail = f"{name} \u00b7 {size} \u00b7 {letter_label}"
             if full_serial:
-                # The destructive confirmation requires the full serial, so
-                # it must be readable somewhere before the dialog opens.
+                # Keep the full serial readable so the target can be
+                # verified before any destructive action.
                 detail += f" \u00b7 S/N {full_serial}"
             self._target_detail.setText(detail)
             self._target_change.setVisible(True)
@@ -1169,13 +1169,13 @@ class MainWindow(QMainWindow):
         if not drive:
             return ""
         name = drive["model"] or drive["name"]
-        serial = self._serial_tail(drive)
         drive_size = DriveDetector.format_size(
             (drive.get("size_gb") or 0) * 1_000_000_000
         )
         identity = f"Drive: {name} \u00b7 {drive_size}"
-        if serial:
-            identity += f" \u00b7 serial \u2026{serial}"
+        full_serial = (drive.get("serial") or "").strip()
+        if full_serial:
+            identity += f" \u00b7 S/N {full_serial}"
         lines = [identity]
         if iso_path:
             iso_name = os.path.basename(iso_path)
@@ -1207,12 +1207,15 @@ class MainWindow(QMainWindow):
     def _require_typed_confirmation(
         self, drive: dict[str, Any] | None, iso_path: str | None = None
     ) -> bool:
-        """Require the full target identity before a destructive operation.
+        """Require the full target identity before a wipe or clone.
 
-        The drive's complete serial number must be typed (the model/name when
-        the hardware reports no serial).  The expected value is deliberately
-        never rendered in the prompt: it is shown on the drive card and in
-        the drive picker, so confirmation requires reading the actual target
+        Flashing is confirmed once by its own warning dialog; this extra
+        challenge is reserved for operations that destroy a drive outside
+        the normal flash workflow. The drive's complete serial number must
+        be typed (the model/name when the hardware reports no serial). The
+        expected value is deliberately never rendered in the prompt: it is
+        shown on the drive card, in the drive picker and in the preceding
+        confirmation, so confirmation requires reading the actual target
         instead of copying the answer out of the dialog.
 
         Returns True only for a non-blank, exact (case-insensitive) match;
@@ -4094,10 +4097,10 @@ class MainWindow(QMainWindow):
         if not drive_path:
             self._progress.set_error("Drive path unavailable")
             return
-        # Require typed confirmation for destructive actions
-        if not self._require_typed_confirmation(current, iso):
-            self._progress.set_error(_MSG_CONFIRM_FAILED)
-            return
+        # Flashing is the app's primary action and was already confirmed
+        # above with the full target identity. The typed-serial challenge is
+        # reserved for wipe and clone, where the operation is destructive
+        # beyond the normal flash workflow.
         self._current_drive = current
         self._active_write_drive = current
 
@@ -5307,9 +5310,9 @@ class MainWindow(QMainWindow):
                 "Drive changed or disconnected \u2014 refresh and re-pick"
             )
             return
-        if not self._require_typed_confirmation(current, None):
-            self._progress.set_error(_MSG_CONFIRM_FAILED)
-            return
+        # Queue writes are still flash writes: the confirmation above already
+        # names the drive and image count. Keep the typed challenge for
+        # wipe/clone instead of charging it on every routine flash.
         self._queue_items = images
         self._queue_index = 0
         self._queue_ok = 0

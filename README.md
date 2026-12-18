@@ -2,9 +2,9 @@
 
 Write disk images to USB drives on Windows 10/11, then verify that every byte was written correctly.
 
-**Current release: 2.1.8** — reliable queue/fleet cancellation, handle-bound
-drive identity in the native writer, replacement-proof image digest caching,
-correct Win32/COM declarations, and publisher-authenticated update manifests.
+**Current release: 2.1.9** — one-confirmation flashing with the full target
+serial shown before writing, while wipe and clone keep typed serial
+confirmation; onboarding and documentation updated to match.
 
 [![Release](https://img.shields.io/github/v/release/flintusb/Flint)](https://github.com/flintusb/Flint/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/flintusb/Flint/total)](https://github.com/flintusb/Flint/releases)
@@ -16,13 +16,14 @@ Flint writes disk images (ISO, IMG, DD) to USB drives on Windows 10/11, then
 reads the drive back and verifies that every byte was written correctly — so
 you can trust the result before you boot from it. It needs no installation
 (a portable `flint.exe`, or one `pip install`), and it never touches a drive
-until you confirm the target by typing its serial number. The same engine is
-available as a fully scriptable command line for power users and IT teams.
+until you confirm the exact target in the erase/write dialog. The same engine
+is available as a fully scriptable command line for power users and IT teams.
 
 ![Flint flashing an ISO to a USB drive](https://flintweb.vercel.app/assets/screenshot.png)
 
 *Flashing an ISO: the image is hashed up front, the target drive is confirmed
-by typing its serial, and the drive is read back after the write.*
+with its full serial shown in the dialog, and the drive is read back after the
+write.*
 
 **Contents**
 
@@ -44,7 +45,8 @@ by typing its serial, and the drive is read back after the write.*
 - **One-click flash** — drag & drop or browse for an image; a SHA-256 checksum
   is computed automatically to confirm the file isn't corrupted.
 - **Drive safety** — every detected USB drive is listed by model, size, and
-  serial; you must type the serial before any write or wipe.
+  serial; flashing shows the full target once, and wipe/clone require typing
+  the serial.
 - **Verify after write** — optionally re-reads the entire drive and compares
   it byte-for-byte against the source image, reporting the exact location of
   any mismatch.
@@ -160,12 +162,14 @@ extension is compiled into the wheel for full write performance.
    click it to browse (Ctrl+O). A SHA-256 checksum is computed immediately.
 2. **Choose the target drive** — click the drive card; model, size, and serial
    are shown (F5 rescans).
-3. **Flash** — confirm the target by typing the drive serial or name when
-   prompted, then it writes and re-reads the drive to verify the result.
+3. **Flash** — confirm the target in the erase/write dialog, which shows the
+   full drive serial, then it writes and re-reads the drive to verify the
+   result.
 
 Flint runs elevated and asks for administrator permission when started. Every
-write and wipe is permanent — the typed confirmation is what prevents
-overwriting the wrong drive.
+write and wipe is permanent — the confirmation dialog names the exact target,
+and Flint re-checks the drive against the live list before writing. Wipe and
+clone additionally require typing the drive serial.
 
 ## Safety & limitations
 
@@ -246,8 +250,8 @@ Flash screen. It adds:
   backup's SHA-256 is shown in the completion report.
 - **Clone** (drive picker → "Clone this drive to another…") copies a drive
   onto a second drive byte-for-byte. The target must be at least as large as
-  the source, must be a different drive, and requires the same typed
-  confirmation as a flash.
+  the source, must be a different drive, and requires typing the target's
+  serial.
 - **Wipe** methods (the ▾ menu next to "Wipe drive"):
   - **Zero fill (fast)** — single pass of zeros
   - **Random data (NIST SP 800-88 clear)** — single pass of random data
