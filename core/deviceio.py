@@ -34,6 +34,22 @@ ES_DISPLAY_REQUIRED = 0x00000002
 
 TRANSIENT_ERRORS = frozenset({1117, 21, 31, 5, 1167})
 
+SECTOR_SIZE = 4096
+
+
+def sector_aligned(size: int, sector: int = SECTOR_SIZE) -> int:
+    """Round *size* up to a whole sector.
+
+    Raw writes to a ``FILE_FLAG_NO_BUFFERING`` handle must be a multiple of
+    the sector size, so the final chunk of an image is zero-padded. Every
+    capacity pre-flight has to use this padded length: comparing the bare
+    image size accepts a drive up to one sector too small and then fails on
+    the very last write.
+    """
+    if size <= 0:
+        return 0
+    return (size + sector - 1) // sector * sector
+
 
 class _Cancelled(Exception):
     """Raised by ``read_bytes_retry`` when the cancel callback fires."""

@@ -275,3 +275,26 @@ def test_backup_emits_finished_once_when_unlock_raises(tmp_path, monkeypatch):
     events = _run(worker)
 
     assert events["done"] == [(True, "")]
+
+
+def test_cancel_during_verification_does_not_publish(tmp_path, monkeypatch):
+    """A cancel during the verify read must not publish the image and then
+    claim it was cancelled: the result must match the resulting state."""
+    payload = b"\x42" * (128 * 1024)
+    fake = _FakeReads(payload)
+    out = tmp_path / "backup.img"
+    worker = _make_worker(fake, out)
+    _patch_kernel(monkeypatch)
+
+    def on_phase(phase: str) -> None:
+        if phase == "Verifying backup":
+            worker.cancel()
+
+    worker.phase.connect(on_phase)
+
+    events = _run(worker)
+
+    assert events["done"] == [(False, "cancelled")]
+    assert not out.exists(), "a cancelled backup must not be published"
+    assert not list(tmp_path.glob("*.partial"))
+    assert not events["digest"]

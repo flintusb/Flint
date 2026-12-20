@@ -561,3 +561,61 @@ def test_drive_poller_interruption_wakes_waiting_thread():
     poller.requestInterruption()
 
     assert poller.wait(1000)
+
+
+# --- source image stored on the target drive (data-loss guard) -------------
+
+
+def test_physical_drive_for_path_maps_local_letters(monkeypatch):
+    from core import drives
+
+    seen: list[str] = []
+
+    def _map(letter: str) -> str:
+        seen.append(letter)
+        return r"\\.\PHYSICALDRIVE3"
+
+    monkeypatch.setattr(
+        drives.DriveDetector,
+        "_physical_drive_for_letter",
+        staticmethod(_map),
+    )
+
+    assert (
+        drives.physical_drive_for_path(r"D:\images\ubuntu.iso")
+        == r"\\.\PHYSICALDRIVE3"
+    )
+    assert seen == ["D"]
+
+
+def test_physical_drive_for_path_ignores_unmappable_paths(monkeypatch):
+    from core import drives
+
+    monkeypatch.setattr(
+        drives.DriveDetector,
+        "_physical_drive_for_letter",
+        staticmethod(lambda letter: None),
+    )
+
+    assert drives.physical_drive_for_path(r"\\server\share\a.iso") is None
+    assert drives.physical_drive_for_path(r"D:\a.iso") is None
+
+
+def test_image_on_target_disk(monkeypatch):
+    from core import drives
+
+    monkeypatch.setattr(
+        drives.DriveDetector,
+        "_physical_drive_for_letter",
+        staticmethod(lambda letter: r"\\.\PHYSICALDRIVE2"),
+    )
+
+    assert drives.image_on_target_disk(r"D:\x.iso", r"\\.\PHYSICALDRIVE2")
+    # Device paths are case-insensitive on Windows.
+    assert drives.image_on_target_disk(r"D:\x.iso", r"\\.\physicaldrive2")
+    assert not drives.image_on_target_disk(r"D:\x.iso", r"\\.\PHYSICALDRIVE3")
+    # A network source cannot be placed on a physical drive: unknown, not "yes".
+    assert not drives.image_on_target_disk(
+        r"\\server\share\x.iso", r"\\.\PHYSICALDRIVE2"
+    )
+    assert not drives.image_on_target_disk(r"D:\x.iso", "")

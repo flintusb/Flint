@@ -435,6 +435,13 @@ def _monkeypatched_writer(monkeypatch, tmp_path, **kwargs):
     monkeypatch.setattr(w, "_open_drive", lambda: ctypes.c_void_p(12345))
     monkeypatch.setattr(w, "_drive_size", lambda handle: 10_000_000)
     monkeypatch.setattr(w, "_flush", lambda handle: None)
+    # Keep unit tests off the real volume→disk IOCTL; the guard itself is
+    # tested directly in test_source_on_target_problem_uses_drive_mapping.
+    from core import drives as _drives
+
+    monkeypatch.setattr(
+        _drives, "image_on_target_disk", lambda image, target: False
+    )
     return w, payload
 
 
@@ -1434,4 +1441,82 @@ def test_filecopy_cancel_after_persistence_skips_tpm_patch(tmp_path, monkeypatch
 
     assert results == [(False, "cancelled")]
     assert tpm_calls == []
+
+
+# ------------------------------------- capacity / source-target guards ------
+
+
+def test_writer_refuses_when_padded_image_does_not_fit(tmp_path, monkeypatch):
+    """The final chunk is padded to 4 KiB: capacity must cover the padding.
+
+    A drive that fits the bare image but not its padded final sector used to
+    accept the job and fail on the very last write, after nearly the whole
+    image had landed.
+    """
+    w, payload = _monkeypatched_writer(monkeypatch, tmp_path)
+    monkeypatch.setattr(w, "_drive_size", lambda handle: len(payload))
+    writes: list[int] = []
+    monkeypatch.setattr(
+        w, "_write_chunk", lambda handle, data: writes.append(len(data))
+    )
+    results: list[tuple[bool, str]] = []
+    w.done.connect(lambda ok, msg: results.append((ok, msg)))
+
+    w._run_inner()
+
+    assert results and results[0][0] is False
+    assert "drive is too small" in results[0][1]
+    assert "padding" in results[0][1]
+    assert writes == [], "nothing may be written once the padding cannot fit"
+
+
+def test_writer_accepts_exact_capacity_when_padded_image_fits(
+    tmp_path, monkeypatch
+):
+    w, payload = _monkeypatched_writer(monkeypatch, tmp_path)
+    from core.deviceio import sector_aligned
+
+    monkeypatch.setattr(w, "_drive_size", lambda handle: sector_aligned(len(payload)))
+    monkeypatch.setattr(w, "_write_chunk", lambda handle, data: None)
+
+    w._run_inner()
+
+    assert w._finished is False
+
+
+def test_source_on_target_problem_uses_drive_mapping(tmp_path, monkeypatch):
+    from core import drives
+
+    w, _ = _monkeypatched_writer(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        drives, "image_on_target_disk", lambda image, target: True
+    )
+    assert "stored on the target drive" in (w._source_on_target_problem() or "")
+
+    monkeypatch.setattr(
+        drives, "image_on_target_disk", lambda image, target: False
+    )
+    assert w._source_on_target_problem() is None
+
+
+def test_writer_run_refuses_source_on_target_before_any_work(
+    tmp_path, monkeypatch
+):
+    w, _ = _monkeypatched_writer(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        w,
+        "_source_on_target_problem",
+        lambda: "the source image is stored on the target drive",
+    )
+    inner: list[str] = []
+    monkeypatch.setattr(w, "_run_inner", lambda: inner.append("ran"))
+    results: list[tuple[bool, str]] = []
+    w.done.connect(lambda ok, msg: results.append((ok, msg)))
+
+    w.run()
+
+    assert inner == []
+    assert results == [
+        (False, "the source image is stored on the target drive")
+    ]
 

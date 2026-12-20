@@ -129,3 +129,14 @@ def test_read_bytes_retry_sleeps_only_between_attempts(monkeypatch):
     assert deviceio.read_bytes_retry(ctypes.c_void_p(1), 512, retries=2) is None
     assert fake.calls == 3
     assert sleep_calls == [0.05, 0.05]
+
+
+def test_sector_aligned_rounds_up_to_whole_sectors():
+    """Capacity pre-flights need the padded length of the final raw chunk."""
+    assert deviceio.sector_aligned(0) == 0
+    assert deviceio.sector_aligned(-5) == 0
+    assert deviceio.sector_aligned(1) == 4096
+    assert deviceio.sector_aligned(4096) == 4096
+    assert deviceio.sector_aligned(4097) == 8192
+    assert deviceio.sector_aligned(100_000) == 102_400
+    assert deviceio.sector_aligned(4097, sector=512) == 4608

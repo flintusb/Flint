@@ -112,7 +112,10 @@ def test_probe_flags_short_read(monkeypatch):
     assert "short read" in msg
 
 
-def test_probe_flags_open_failure(monkeypatch):
+def test_probe_reports_open_failure_as_unverified(monkeypatch):
+    """An unopenable drive proves nothing about capacity: it may be mounted
+    or in use. It must be reported as unverified, never as a counterfeit."""
+
     def _fail(path):
         raise OSError("access denied")
 
@@ -120,7 +123,8 @@ def test_probe_flags_open_failure(monkeypatch):
 
     suspicious, msg = fd.probe_capacity(r"\\.\PHYSICALDRIVE1", 16 * 2**30)
 
-    assert suspicious is True
+    assert suspicious is False
+    assert "unverified" in msg
     assert "cannot open" in msg
 
 

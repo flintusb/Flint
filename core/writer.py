@@ -24,6 +24,7 @@ from core.deviceio import (
     kernel32,
     lock_volumes,
     open_drive,
+    sector_aligned,
     seek,
     unlock_volumes,
     write_bytes_retry,
@@ -258,6 +259,27 @@ class UsbWriter(QThread):
         """
         validate_handle(handle, self.target_identity, operation="write")
 
+    def _source_on_target_problem(self) -> str | None:
+        """Refuse an image stored on the drive this write will erase.
+
+        File-copy mode runs ``diskpart clean`` before the image is read, so
+        a source on the target would be destroyed first. Raw mode is usually
+        saved by the volume locks, but the explicit check gives a clear
+        early error instead of a sharing violation.
+        """
+        try:
+            from core.drives import image_on_target_disk
+
+            if image_on_target_disk(self.iso_path, self.drive_path):
+                return (
+                    "the source image is stored on the target drive and "
+                    "would be erased before it could be read; copy the "
+                    "image to another location first"
+                )
+        except Exception:
+            logger.debug("source/target check failed", exc_info=True)
+        return None
+
     def _validate_before_partition(self) -> None:
         """Identity check before diskpart wipes the target's partition table.
 
@@ -302,6 +324,10 @@ class UsbWriter(QThread):
             | ES_SYSTEM_REQUIRED
         )
         try:
+            problem = self._source_on_target_problem()
+            if problem:
+                self._emit_done(False, problem)
+                return
             mode = diskpart.resolve_write_mode(
                 self.write_mode, self.iso_path
             )
@@ -495,10 +521,22 @@ class UsbWriter(QThread):
                 raise ValueError("ISO file is empty")
             handle = self._open_drive()
             target_capacity = self._drive_size(handle)
-            if target_capacity < total:
+            # Raw writes pad the final chunk to a whole sector, so the real
+            # requirement is the padded length, not the bare image size. A
+            # drive that fits the image but not its padding used to fail on
+            # the very last write (after nearly the whole image landed).
+            required = sector_aligned(total)
+            if target_capacity < required:
                 self._finished = True
+                detail = (
+                    f" (needs {required:,} bytes including final sector "
+                    f"padding, drive has {target_capacity:,})"
+                    if required != total
+                    else ""
+                )
                 self.done.emit(
-                    False, "drive is too small for this image"
+                    False,
+                    f"drive is too small for this image{detail}",
                 )
                 return
         except Exception as exc:

@@ -1201,15 +1201,25 @@ def _payload_capacity_problem(
     payload: str, drive: dict[str, Any]
 ) -> str | None:
     """A-04: refuse a payload that cannot fit, using its extracted size."""
+    from core.deviceio import sector_aligned
+
     try:
         size = os.path.getsize(payload)
     except OSError as exc:
         return f"could not read {os.path.basename(payload)}: {exc}"
     capacity = _drive_capacity(drive)
-    if size > capacity:
+    # Raw writes pad the last chunk to a whole sector, so the drive must
+    # hold the padded length, not just the bare image.
+    required = sector_aligned(size)
+    if required > capacity:
+        padding = (
+            f", {required:,} bytes with final sector padding"
+            if required != size
+            else ""
+        )
         return (
             f"image is larger than target {_serial_of(drive)} "
-            f"({size:,} bytes vs {capacity:,} bytes)"
+            f"({size:,} bytes{padding} vs {capacity:,} bytes)"
         )
     return None
 
@@ -1885,6 +1895,15 @@ def _cmd_flash(opts: dict[str, object]) -> int:
             "refusing to flash the system disk (the OS is running from this drive)",
             EXIT_USAGE,
         )
+    from core.drives import image_on_target_disk
+
+    if image_on_target_disk(image, str(drive.get("physical_path") or "")):
+        return _result(
+            "fail",
+            "the image is stored on the target drive \u2014 copy it "
+            "elsewhere first (the drive is about to be erased)",
+            EXIT_USAGE,
+        )
     if opts.get("check-fake"):
         denied = _check_fake_drive(drive, bool(opts.get("yes")))
         if denied is not None:
@@ -2361,6 +2380,17 @@ def _cmd_queue(opts: dict[str, object]) -> int:
     )
     if issue:
         return _result("fail", issue, EXIT_USAGE)
+    from core.drives import image_on_target_disk
+
+    for queued in images:
+        if image_on_target_disk(queued, str(drive.get("physical_path") or "")):
+            return _result(
+                "fail",
+                f"{os.path.basename(queued)} is stored on the target drive "
+                "\u2014 copy it elsewhere first (the drive is about to be "
+                "erased)",
+                EXIT_USAGE,
+            )
     letters = drive.get("letters") or (
         [drive["letter"]] if drive.get("letter") else []
     )

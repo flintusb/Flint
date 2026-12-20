@@ -336,5 +336,14 @@ def test_fake_capacity_results_surface_as_dialogs(
         w._on_fake_capacity_result(False, "read back normally")
         assert shown[-1]["kind"] == "success"
         assert w._fake_worker is None
+        # An inconclusive probe (drive could not be opened) is a warning,
+        # never a "passed" and never a counterfeit verdict.
+        w._fake_worker = _FakeProbe(r"\\.\PHYSICALDRIVE9", 1_000_000_000)
+        w._on_fake_capacity_result(
+            False, "unverified: cannot open drive for probe (access denied)"
+        )
+        assert shown[-1]["kind"] == "warning"
+        assert "unverified" in shown[-1]["title"].lower() or "unverified" in shown[-1]["message"].lower()
+        assert w._fake_worker is None
     finally:
         w._shutdown()

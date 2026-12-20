@@ -951,6 +951,21 @@ class MainWindow(QMainWindow):
                 buttons=[("Close", "primary", "close")],
             )
             return
+        if note.startswith("unverified"):
+            # The probe could not run (drive mounted/in use, transient
+            # error).  That proves nothing about the capacity - never
+            # present it as a pass or as a counterfeit.
+            self._completion(
+                self,
+                kind="warning",
+                title="Drive capacity unverified",
+                message=(
+                    f"{note}\n\nClose any program using the drive and try "
+                    "again if you need the probe's result."
+                ),
+                buttons=[("Close", "primary", "close")],
+            )
+            return
         self._completion(
             self,
             kind="success",
@@ -3476,6 +3491,15 @@ class MainWindow(QMainWindow):
     def _on_wtg_changed(self, enabled: bool) -> None:
         self._on_expert_changed()
         if enabled:
+            if self._tpm_bypass_toggle.isChecked():
+                # The TPM patch targets sources\boot.wim on the target, but
+                # Windows To Go applies install.wim with DISM and never puts
+                # the setup media there - the combination cannot succeed.
+                self._tpm_bypass_toggle.setChecked(False)
+                self._progress.set_warning(
+                    "TPM bypass disabled: Windows To Go applies the image, "
+                    "so sources\\boot.wim is not on the drive to patch."
+                )
             # Windows To Go requires an NTFS target; keep the choice honest.
             self._filesystem_combo.setCurrentIndex(
                 self._filesystem_combo.findData("ntfs")
@@ -3538,7 +3562,10 @@ class MainWindow(QMainWindow):
         self._wtg_toggle.setEnabled(expert and not hybrid)
         self._tpm_bypass_toggle.setVisible(expert and self._iso_windows)
         self._tpm_bypass_toggle.setEnabled(
-            expert and self._iso_windows and not hybrid
+            expert
+            and self._iso_windows
+            and not hybrid
+            and not self._wtg_toggle.isChecked()
         )
         if hybrid:
             self._persistence_toggle.setChecked(False)
@@ -3700,6 +3727,28 @@ class MainWindow(QMainWindow):
             return False
         self._progress.set_error(message)
         return True
+
+    def _refuse_if_source_on_target(
+        self, image: str, drive: dict[str, Any] | None
+    ) -> bool:
+        """Refuse an image stored on the drive it is about to erase.
+
+        File-copy writes repartition the target before reading the image, so
+        the source would be destroyed first. Returns True when refused.
+        """
+        if not image or not drive:
+            return False
+        from core.drives import image_on_target_disk
+
+        if image_on_target_disk(
+            image, str(drive.get("physical_path") or "")
+        ):
+            self._progress.set_error(
+                "The image is stored on the target drive \u2014 copy it "
+                "elsewhere first: the drive is about to be erased."
+            )
+            return True
+        return False
 
     def _set_controls_enabled(self, enabled: bool) -> None:
         for widget in self._controls:
@@ -3895,6 +3944,14 @@ class MainWindow(QMainWindow):
         bypass_tpm = bool(
             expert and is_windows and self._tpm_bypass_toggle.isChecked()
         )
+        if wtg and bypass_tpm:
+            return (
+                None,
+                (
+                    "TPM bypass cannot be combined with Windows To Go: the "
+                    "applied image has no sources\\boot.wim to patch"
+                ),
+            )
         mode = self._mode_combo.currentData() if expert else "auto"
         if is_hybrid and mode == "filecopy":
             return None, "Hybrid ISO detected \u2014 raw write required"
@@ -4035,6 +4092,10 @@ class MainWindow(QMainWindow):
             return
         drive = self._current_drive
         name = drive["model"] or drive["name"]
+        if self._refuse_if_source_on_target(
+            str(self._iso_zone.source_path or iso), drive
+        ):
+            return
         iso_name = os.path.basename(iso)
         plan, problem = self._writer_plan(
             iso,
@@ -5310,6 +5371,12 @@ class MainWindow(QMainWindow):
                 "Drive changed or disconnected \u2014 refresh and re-pick"
             )
             return
+        # Every queued image is checked before the first write: after the
+        # first repartition a later image stored on the drive would already
+        # be gone, so a per-item check would be too late.
+        for image in images:
+            if self._refuse_if_source_on_target(image, current):
+                return
         # Queue writes are still flash writes: the confirmation above already
         # names the drive and image count. Keep the typed challenge for
         # wipe/clone instead of charging it on every routine flash.
@@ -5340,6 +5407,9 @@ class MainWindow(QMainWindow):
                 self._disarm_fleet("no drive available")
             else:
                 self._fail_queue("no drive selected")
+            return
+        if self._refuse_if_source_on_target(image, selected):
+            self._fail_queue("the image is stored on the target drive")
             return
         if self._refuse_if_system_disk(selected):
             if self._fleet_busy:
@@ -5893,6 +5963,11 @@ class MainWindow(QMainWindow):
             self._fleet_start_drive(drive)
 
     def _fleet_start_drive(self, drive: dict[str, Any]) -> None:
+        session = self._fleet
+        for image in (session.images if session is not None else []):
+            if self._refuse_if_source_on_target(image, drive):
+                self._disarm_fleet("the image is stored on the target drive")
+                return
         self._fleet_drive = drive
         self._fleet_image_index = 0
         self._fleet_busy = True

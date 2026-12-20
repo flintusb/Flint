@@ -1415,6 +1415,11 @@ def test_flash_allows_non_system_drive(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         drives, "DriveDetector", lambda: _FakeDetector(set())
     )
+    # The source-on-target guard also maps the image's volume to a disk;
+    # this test is about the system-disk refusal, so keep it off the IOCTL.
+    monkeypatch.setattr(
+        drives, "image_on_target_disk", lambda image, target: False
+    )
 
     rc = cli._cmd_flash(
         {"image": str(image), "drive": "E", "confirm": "ABC1234"}

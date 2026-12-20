@@ -1,11 +1,13 @@
 """Detect counterfeit USB drives with inflated capacity reports.
 
 The probe is **non-destructive**: it reads from high offsets near the end
-of the reported capacity.  Failing reads (cannot open, seek/read errors,
-short reads) mean the drive does not actually have the capacity it
-advertises and are reported as suspicious.  Uniform data is reported as
-*unverified* rather than fake, because a freshly formatted or never-written
-region is uniform too - the caller may warn, but the flash is not blocked.
+of the reported capacity.  A failed read at that offset (seek/read errors,
+short reads) means the drive does not actually have the capacity it
+advertises and is reported as suspicious.  An unopenable drive is reported
+as *unverified* instead - it may simply be mounted or in use.  Uniform data
+is also *unverified* rather than fake, because a freshly formatted or
+never-written region is uniform too - the caller may warn, but the flash is
+not blocked.
 
 A destructive write-back probe (write a pattern to the tail, read it back)
 used to live here; nothing called it and the only CLI flag named
@@ -85,7 +87,13 @@ def probe_capacity(drive_path: str, reported_bytes: int) -> tuple[bool, str]:
     try:
         handle = _open_for_read(drive_path)
     except OSError as exc:
-        return True, f"cannot open drive for probe: {exc}"
+        # An unopenable drive is NOT evidence of a counterfeit: it may be
+        # mounted, in use, or transiently re-enumerating.  Report it as
+        # unverified so callers warn instead of blocking or alarming.
+        return False, (
+            f"unverified: cannot open drive for probe ({exc}); capacity "
+            "was not checked"
+        )
     try:
         _seek(handle, probe_offset)
         data = _read_chunk(handle, PROBE_SIZE)

@@ -496,3 +496,37 @@ class DriveDetector:
         if len(path) >= 2 and path[1] == ":":
             return path[0]
         return None
+
+
+def physical_drive_for_path(path: str) -> str | None:
+    """Physical drive holding the volume that contains *path*, or None.
+
+    Only local drive-letter paths can be resolved; UNC/network paths and
+    unmappable volumes return None (callers must treat that as "unknown",
+    never as "safe"). Uses the same fail-closed extent mapping as the drive
+    list: a volume spanning several disks is not attributed to one of them.
+    """
+    try:
+        drive = os.path.splitdrive(os.path.abspath(path))[0]
+    except (OSError, ValueError):
+        return None
+    if len(drive) < 2 or drive[1] != ":" or not drive[0].isalpha():
+        return None
+    return DriveDetector._physical_drive_for_letter(drive[0].upper())
+
+
+def image_on_target_disk(image_path: str, target_path: str) -> bool:
+    """True when *image_path* lives on the physical drive *target_path*.
+
+    A destructive write must never erase the image it is about to read.
+    Unknown source locations return False: refusing every write whose
+    source is on a network share would be worse than the hazard it avoids
+    (the write itself is still guarded by locks and identity checks).
+    """
+    if not image_path or not target_path:
+        return False
+    source_disk = physical_drive_for_path(image_path)
+    return bool(
+        source_disk
+        and source_disk.casefold() == str(target_path).casefold()
+    )

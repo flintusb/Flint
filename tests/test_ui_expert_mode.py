@@ -180,3 +180,35 @@ def test_help_button_hover_shows_instant_fading_bubble(qapp, tmp_path):
         assert not bubble.isVisible(), "bubble must fade out and hide"
     finally:
         w._shutdown()
+
+
+def test_windows_to_go_disables_tpm_bypass(qapp, tmp_path, monkeypatch):
+    """WTG applies install.wim, so sources\\boot.wim is never on the drive:
+    the TPM patch cannot work and the combination must be prevented."""
+    import core.settings as s
+
+    w = _make_window(qapp, tmp_path)
+    try:
+        s.set_many(expert_mode=True)
+        w._iso_windows = True
+        w._update_expert_visibility()
+        w._tpm_bypass_toggle.setChecked(True)
+        assert w._tpm_bypass_toggle.isChecked()
+
+        w._wtg_toggle.setChecked(True)  # emits toggled → _on_wtg_changed
+
+        assert w._wtg_toggle.isChecked()
+        assert not w._tpm_bypass_toggle.isChecked()
+        assert not w._tpm_bypass_toggle.isEnabled()
+
+        # Defence in depth: even a forced toggle cannot build a WTG plan.
+        monkeypatch.setattr(
+            w._tpm_bypass_toggle, "isChecked", lambda: True
+        )
+        plan, problem = w._writer_plan(
+            r"C:\image.iso", is_linux=False, is_windows=True, is_hybrid=False
+        )
+        assert plan is None
+        assert "cannot be combined" in (problem or "")
+    finally:
+        w._shutdown()

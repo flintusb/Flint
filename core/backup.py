@@ -213,16 +213,25 @@ class BackupWorker(QThread):
                 verify_digest = hashlib.sha256()
                 with open(partial_path, "rb") as vf:
                     while vchunk := vf.read(self.CHUNK_SIZE):
+                        if self._canceled:
+                            break
                         verify_digest.update(vchunk)
-                if verify_digest.hexdigest() != digest.hexdigest():
+                if self._canceled:
+                    # Cancelled during the verification read: never publish
+                    # the image and then report "cancelled".  The finally
+                    # block removes the .partial file, so the reported
+                    # outcome matches the resulting state.
+                    pass
+                elif verify_digest.hexdigest() != digest.hexdigest():
                     raise OSError("backup verification failed: file does not match drive contents")
-                if out_file is not None:
-                    out_file.close()
-                    out_file = None
-                # Success only: publish the verified image atomically.
-                os.replace(partial_path, self.out_path)
-                success = True
-                self.digest.emit(digest.hexdigest())
+                else:
+                    if out_file is not None:
+                        out_file.close()
+                        out_file = None
+                    # Success only: publish the verified image atomically.
+                    os.replace(partial_path, self.out_path)
+                    success = True
+                    self.digest.emit(digest.hexdigest())
         except Exception as exc:
             self._emit_finished(False, str(exc))
             return
