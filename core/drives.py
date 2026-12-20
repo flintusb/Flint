@@ -4,6 +4,7 @@ import shutil
 import threading
 import winreg
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from enum import Enum
 from typing import Any
 
 import psutil
@@ -16,6 +17,10 @@ logger = logging.getLogger("flint")
 # B15: pagefile/boot-volume configuration does not change while the app
 # runs, so the extra system-disk lookups are resolved once per process.
 _OTHER_SYSTEM_CACHE: set[str] | None = None
+
+#: Upper bound for the volume-extents buffer (spanned volumes can overlap
+#: more than one disk; 16 is far beyond any realistic layout).
+_MAX_VOLUME_EXTENTS = 16
 
 
 class DrivePoller(QThread):
@@ -326,12 +331,14 @@ class DriveDetector:
         return result
 
     @staticmethod
-    def _physical_drive_for_letter(letter: str) -> str | None:
-        """Map a drive letter to its ``\\\\.\\PHYSICALDRIVEn`` path.
+    def _disk_extents_for_letter(letter: str) -> list[str] | None:
+        """Every physical drive backing volume *letter*, or None if unknown.
 
-        Uses IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS. Returns None when the
-        volume spans multiple disks or the query fails — callers must skip
-        such drives (fail closed) rather than write to a volume handle.
+        Unlike :meth:`_physical_drive_for_letter` this keeps all extents: a
+        volume that spans several disks overlaps all of them, and a
+        destructive caller must consider any overlap.  ``None`` means the
+        mapping failed (never "no disks"); an empty list means the IOCTL
+        succeeded but reported no extents.
         """
         import ctypes
 
@@ -349,14 +356,12 @@ class DriveDetector:
         class _VolumeDiskExtents(ctypes.Structure):
             _fields_ = [
                 ("NumberOfDiskExtents", ctypes.c_ulong),
-                ("DiskExtents", _DiskExtent * 1),
+                ("DiskExtents", _DiskExtent * _MAX_VOLUME_EXTENTS),
             ]
 
         handle = k32.CreateFileW(
             f"\\\\.\\{letter}:",
-            0x80,  # FILE_READ_ATTRIBUTES — this IOCTL needs no read access;
-            # GENERIC_READ is denied unelevated and would break OS-disk
-            # identification for every non-admin run
+            0x80,  # FILE_READ_ATTRIBUTES - enough for the extents IOCTL
             0x1 | 0x2,  # FILE_SHARE_READ | FILE_SHARE_WRITE
             None,
             3,  # OPEN_EXISTING
@@ -378,11 +383,30 @@ class DriveDetector:
                 ctypes.byref(returned),
                 None,
             )
-            if ok and extents.NumberOfDiskExtents == 1:
-                return f"\\\\.\\PHYSICALDRIVE{extents.DiskExtents[0].DiskNumber}"
-            return None
+            if not ok:
+                return None
+            count = min(
+                int(extents.NumberOfDiskExtents), _MAX_VOLUME_EXTENTS
+            )
+            return [
+                f"\\\\.\\PHYSICALDRIVE{extents.DiskExtents[index].DiskNumber}"
+                for index in range(count)
+            ]
         finally:
             k32.CloseHandle(handle)
+
+    @staticmethod
+    def _physical_drive_for_letter(letter: str) -> str | None:
+        """Map a drive letter to its ``\\\\.\\PHYSICALDRIVEn`` path.
+
+        Uses IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS. Returns None when the
+        volume spans multiple disks or the query fails — callers must skip
+        such drives (fail closed) rather than write to a volume handle.
+        """
+        extents = DriveDetector._disk_extents_for_letter(letter)
+        if extents is None or len(extents) != 1:
+            return None
+        return extents[0]
 
     def _disk_size_bytes(self, physical_path: str, volume_total: int) -> int:
         """Exact disk size in bytes, falling back to the volume size.
@@ -498,35 +522,120 @@ class DriveDetector:
         return None
 
 
+class DiskRelation(Enum):
+    """Where a source image lives relative to a target physical drive."""
+
+    SAME_DISK = "same_disk"
+    DIFFERENT_DISK = "different_disk"
+    UNKNOWN = "unknown"
+
+
+def _source_drive_letter(path: str) -> tuple[str | None, DiskRelation | None]:
+    """Classify *path*'s volume.
+
+    Returns ``(letter, None)`` when a local drive letter was identified,
+    ``(None, DIFFERENT_DISK)`` for a clearly non-local path (UNC, or a
+    ``\\\\?\\UNC\\`` extended path), and ``(None, UNKNOWN)`` when the volume
+    cannot be classified safely.
+    """
+    text = str(path or "")
+    if text.startswith("\\\\?\\"):
+        stripped = text[4:]
+        if stripped.upper().startswith("UNC\\"):
+            return None, DiskRelation.DIFFERENT_DISK
+        if len(stripped) >= 2 and stripped[1] == ":" and stripped[0].isalpha():
+            return stripped[0].upper(), None
+        # \\?\Volume{...} and other extended forms: local but unmappable.
+        return None, DiskRelation.UNKNOWN
+    try:
+        drive = os.path.splitdrive(os.path.abspath(text))[0]
+    except (OSError, ValueError):
+        return None, DiskRelation.UNKNOWN
+    if len(drive) >= 2 and drive[1] == ":" and drive[0].isalpha():
+        return drive[0].upper(), None
+    if drive.startswith("\\\\"):
+        # UNC path - genuinely non-local.
+        return None, DiskRelation.DIFFERENT_DISK
+    return None, DiskRelation.UNKNOWN
+
+
+def _drive_is_remote(letter: str) -> bool | None:
+    """True for a network-mapped drive, False for a local one, None unknown."""
+    try:
+        import win32file
+
+        kind = win32file.GetDriveType(f"{letter}:\\")
+    except Exception:
+        return None
+    if kind == win32file.DRIVE_REMOTE:
+        return True
+    if kind in (
+        win32file.DRIVE_FIXED,
+        win32file.DRIVE_REMOVABLE,
+        win32file.DRIVE_RAMDISK,
+    ):
+        return False
+    return None
+
+
+def disk_relation(image_path: str, target_path: str) -> DiskRelation:
+    """Where *image_path* lives relative to the target physical drive.
+
+    ``SAME_DISK`` means a destructive write must be refused. ``UNKNOWN``
+    means the source is local but its disk could not be established -
+    destructive callers must be conservative, because "could not check" is
+    not "different". A UNC path or a mapped network drive is
+    ``DIFFERENT_DISK``: it cannot be on the local target, and refusing it
+    would block every network-hosted image. A target that is not a
+    physical-drive path is also ``DIFFERENT_DISK`` (no raw-disk erase can
+    reach the source's disk).
+    """
+    if not image_path or not target_path:
+        return DiskRelation.UNKNOWN
+    target = str(target_path).strip()
+    if not target.upper().startswith("\\\\.\\PHYSICALDRIVE"):
+        return DiskRelation.DIFFERENT_DISK
+    letter, verdict = _source_drive_letter(image_path)
+    if verdict is not None:
+        return verdict
+    assert letter is not None
+    if _drive_is_remote(letter) is True:
+        return DiskRelation.DIFFERENT_DISK
+    try:
+        extents = DriveDetector._disk_extents_for_letter(letter)
+    except Exception:
+        return DiskRelation.UNKNOWN
+    if extents is None:
+        return DiskRelation.UNKNOWN
+    target_key = target.casefold()
+    if any(extent.casefold() == target_key for extent in extents):
+        return DiskRelation.SAME_DISK
+    return DiskRelation.DIFFERENT_DISK
+
+
 def physical_drive_for_path(path: str) -> str | None:
     """Physical drive holding the volume that contains *path*, or None.
 
-    Only local drive-letter paths can be resolved; UNC/network paths and
-    unmappable volumes return None (callers must treat that as "unknown",
-    never as "safe"). Uses the same fail-closed extent mapping as the drive
-    list: a volume spanning several disks is not attributed to one of them.
+    Kept for callers that only need a single disk.  A volume spanning
+    several disks yields None here; use :func:`disk_relation` when an
+    overlap must be detected (destructive operations).
     """
+    letter, verdict = _source_drive_letter(path)
+    if letter is None or verdict is not None:
+        return None
     try:
-        drive = os.path.splitdrive(os.path.abspath(path))[0]
-    except (OSError, ValueError):
+        extents = DriveDetector._disk_extents_for_letter(letter)
+    except Exception:
         return None
-    if len(drive) < 2 or drive[1] != ":" or not drive[0].isalpha():
+    if extents is None or len(extents) != 1:
         return None
-    return DriveDetector._physical_drive_for_letter(drive[0].upper())
+    return extents[0]
 
 
 def image_on_target_disk(image_path: str, target_path: str) -> bool:
-    """True when *image_path* lives on the physical drive *target_path*.
+    """True only when the image is *proven* to be on the target disk.
 
-    A destructive write must never erase the image it is about to read.
-    Unknown source locations return False: refusing every write whose
-    source is on a network share would be worse than the hazard it avoids
-    (the write itself is still guarded by locks and identity checks).
+    Compatibility helper; safety decisions should use
+    :func:`disk_relation` because an unproven result is not a safe one.
     """
-    if not image_path or not target_path:
-        return False
-    source_disk = physical_drive_for_path(image_path)
-    return bool(
-        source_disk
-        and source_disk.casefold() == str(target_path).casefold()
-    )
+    return disk_relation(image_path, target_path) is DiskRelation.SAME_DISK

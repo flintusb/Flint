@@ -440,7 +440,9 @@ def _monkeypatched_writer(monkeypatch, tmp_path, **kwargs):
     from core import drives as _drives
 
     monkeypatch.setattr(
-        _drives, "image_on_target_disk", lambda image, target: False
+        _drives,
+        "disk_relation",
+        lambda image, target: _drives.DiskRelation.DIFFERENT_DISK,
     )
     return w, payload
 
@@ -1489,12 +1491,24 @@ def test_source_on_target_problem_uses_drive_mapping(tmp_path, monkeypatch):
 
     w, _ = _monkeypatched_writer(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        drives, "image_on_target_disk", lambda image, target: True
+        drives,
+        "disk_relation",
+        lambda image, target: drives.DiskRelation.SAME_DISK,
     )
     assert "stored on the target drive" in (w._source_on_target_problem() or "")
 
+    # An unknown local mapping is not proof of safety.
     monkeypatch.setattr(
-        drives, "image_on_target_disk", lambda image, target: False
+        drives,
+        "disk_relation",
+        lambda image, target: drives.DiskRelation.UNKNOWN,
+    )
+    assert "could not determine" in (w._source_on_target_problem() or "")
+
+    monkeypatch.setattr(
+        drives,
+        "disk_relation",
+        lambda image, target: drives.DiskRelation.DIFFERENT_DISK,
     )
     assert w._source_on_target_problem() is None
 
@@ -1510,6 +1524,13 @@ def test_writer_run_refuses_source_on_target_before_any_work(
     )
     inner: list[str] = []
     monkeypatch.setattr(w, "_run_inner", lambda: inner.append("ran"))
+    monkeypatch.setattr(
+        w,
+        "_lock_volumes",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("volumes must not be locked when refused")
+        ),
+    )
     results: list[tuple[bool, str]] = []
     w.done.connect(lambda ok, msg: results.append((ok, msg)))
 

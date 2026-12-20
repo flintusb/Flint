@@ -1288,6 +1288,30 @@ def _check_fake_drive(drive: dict[str, Any], assume_yes: bool) -> int | None:
     return _result("fail", f"fake drive detected — {msg}", EXIT_USAGE)
 
 
+def _source_on_target_error(image: str, drive: dict[str, Any]) -> str | None:
+    """Why *image* may not be written to *drive*, or None when it is safe.
+
+    Same policy as the writer and GUI: a proven same-disk source is
+    refused, and so is a local source whose disk cannot be determined
+    ("could not check" is not "different"); network sources are allowed.
+    """
+    from core.drives import DiskRelation, disk_relation
+
+    relation = disk_relation(image, str(drive.get("physical_path") or ""))
+    if relation is DiskRelation.SAME_DISK:
+        return (
+            "the image is stored on the target drive \u2014 copy it "
+            "elsewhere first (the drive is about to be erased)"
+        )
+    if relation is DiskRelation.UNKNOWN:
+        return (
+            "could not determine which drive holds the image \u2014 refusing "
+            "to erase the target; move it to a local drive or a network "
+            "share and retry"
+        )
+    return None
+
+
 def _serial_of(drive: dict[str, Any]) -> str:
     return drive.get("serial") or drive.get("name") or ""
 
@@ -1897,15 +1921,9 @@ def _cmd_flash(opts: dict[str, object]) -> int:
             "refusing to flash the system disk (the OS is running from this drive)",
             EXIT_USAGE,
         )
-    from core.drives import image_on_target_disk
-
-    if image_on_target_disk(image, str(drive.get("physical_path") or "")):
-        return _result(
-            "fail",
-            "the image is stored on the target drive \u2014 copy it "
-            "elsewhere first (the drive is about to be erased)",
-            EXIT_USAGE,
-        )
+    problem = _source_on_target_error(image, drive)
+    if problem:
+        return _result("fail", problem, EXIT_USAGE)
     if opts.get("check-fake"):
         denied = _check_fake_drive(drive, bool(opts.get("yes")))
         if denied is not None:
@@ -2429,17 +2447,10 @@ def _cmd_queue(opts: dict[str, object]) -> int:
     )
     if issue:
         return _result("fail", issue, EXIT_USAGE)
-    from core.drives import image_on_target_disk
-
     for queued in images:
-        if image_on_target_disk(queued, str(drive.get("physical_path") or "")):
-            return _result(
-                "fail",
-                f"{os.path.basename(queued)} is stored on the target drive "
-                "\u2014 copy it elsewhere first (the drive is about to be "
-                "erased)",
-                EXIT_USAGE,
-            )
+        problem = _source_on_target_error(queued, drive)
+        if problem:
+            return _result("fail", problem, EXIT_USAGE)
     letters = drive.get("letters") or (
         [drive["letter"]] if drive.get("letter") else []
     )

@@ -164,6 +164,95 @@ def test_wipe_valid_method_dispatches(tmp_path, monkeypatch, capsys):
     assert records[-1]["drive_serial"] == "ABC1234"
 
 
+def test_flash_refuses_unknown_source_disk(tmp_path, monkeypatch, capsys):
+    """A local image whose disk cannot be mapped must not be assumed safe."""
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    from core import drives
+
+    monkeypatch.setattr(
+        drives, "DriveDetector", lambda: _FakeDetector(set())
+    )
+    monkeypatch.setattr(
+        drives,
+        "disk_relation",
+        lambda image_path, target: drives.DiskRelation.UNKNOWN,
+    )
+    started: list = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: started.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_flash(
+        {"image": str(image), "drive": "E", "confirm": "ABC1234"}
+    )
+
+    assert rc == cli.EXIT_USAGE
+    assert "could not determine" in capsys.readouterr().out.lower()
+    assert started == []
+
+
+def test_flash_refuses_source_on_target_disk(tmp_path, monkeypatch, capsys):
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    from core import drives
+
+    monkeypatch.setattr(
+        drives, "DriveDetector", lambda: _FakeDetector(set())
+    )
+    monkeypatch.setattr(
+        drives,
+        "disk_relation",
+        lambda image_path, target: drives.DiskRelation.SAME_DISK,
+    )
+    started: list = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: started.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_flash(
+        {"image": str(image), "drive": "E", "confirm": "ABC1234"}
+    )
+
+    assert rc == cli.EXIT_USAGE
+    assert "stored on the target drive" in capsys.readouterr().out
+    assert started == []
+
+
+def test_queue_refuses_source_on_target_disk(
+    tmp_path, monkeypatch, capsys
+):
+    image = tmp_path / "a.iso"
+    image.write_bytes(b"data")
+    queue_file = tmp_path / "queue.txt"
+    queue_file.write_text(str(image), encoding="utf-8")
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    from core import drives
+
+    monkeypatch.setattr(
+        drives, "DriveDetector", lambda: _FakeDetector(set())
+    )
+    monkeypatch.setattr(
+        drives,
+        "disk_relation",
+        lambda image_path, target: drives.DiskRelation.SAME_DISK,
+    )
+    started: list = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: started.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_queue(
+        {"file": str(queue_file), "drive": "E", "confirm": "ABC1234"}
+    )
+
+    assert rc == cli.EXIT_USAGE
+    assert "stored on the target drive" in capsys.readouterr().out
+    assert started == []
+
+
 def test_backup_requires_out(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
     rc = cli._cmd_backup({"drive": "E", "confirm": "ABC1234"})
@@ -1475,7 +1564,9 @@ def test_flash_allows_non_system_drive(tmp_path, monkeypatch, capsys):
     # The source-on-target guard also maps the image's volume to a disk;
     # this test is about the system-disk refusal, so keep it off the IOCTL.
     monkeypatch.setattr(
-        drives, "image_on_target_disk", lambda image, target: False
+        drives,
+        "disk_relation",
+        lambda image, target: drives.DiskRelation.DIFFERENT_DISK,
     )
 
     rc = cli._cmd_flash(

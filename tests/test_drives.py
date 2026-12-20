@@ -565,21 +565,36 @@ def test_drive_poller_interruption_wakes_waiting_thread():
 
 # --- source image stored on the target drive (data-loss guard) -------------
 
+# --- source image stored on the target drive (data-loss guard) -------------
+
+_TARGET = r"\\.\PHYSICALDRIVE2"
+
+
+def _set_extents(monkeypatch, extents):
+    """Patch the volume-extent lookup (None = mapping failed)."""
+    from core import drives
+
+    calls: list[str] = []
+
+    def _lookup(letter):
+        calls.append(letter)
+        if isinstance(extents, Exception):
+            raise extents
+        return extents
+
+    monkeypatch.setattr(
+        drives.DriveDetector, "_disk_extents_for_letter", staticmethod(_lookup)
+    )
+    # Deterministic "local drive" classification; the remote case is
+    # overridden per test.
+    monkeypatch.setattr(drives, "_drive_is_remote", lambda letter: False)
+    return calls
+
 
 def test_physical_drive_for_path_maps_local_letters(monkeypatch):
     from core import drives
 
-    seen: list[str] = []
-
-    def _map(letter: str) -> str:
-        seen.append(letter)
-        return r"\\.\PHYSICALDRIVE3"
-
-    monkeypatch.setattr(
-        drives.DriveDetector,
-        "_physical_drive_for_letter",
-        staticmethod(_map),
-    )
+    seen = _set_extents(monkeypatch, [r"\\.\PHYSICALDRIVE3"])
 
     assert (
         drives.physical_drive_for_path(r"D:\images\ubuntu.iso")
@@ -591,31 +606,151 @@ def test_physical_drive_for_path_maps_local_letters(monkeypatch):
 def test_physical_drive_for_path_ignores_unmappable_paths(monkeypatch):
     from core import drives
 
-    monkeypatch.setattr(
-        drives.DriveDetector,
-        "_physical_drive_for_letter",
-        staticmethod(lambda letter: None),
-    )
+    _set_extents(monkeypatch, None)
 
     assert drives.physical_drive_for_path(r"\\server\share\a.iso") is None
     assert drives.physical_drive_for_path(r"D:\a.iso") is None
 
 
-def test_image_on_target_disk(monkeypatch):
+def test_physical_drive_for_path_rejects_multi_extent(monkeypatch):
     from core import drives
 
-    monkeypatch.setattr(
-        drives.DriveDetector,
-        "_physical_drive_for_letter",
-        staticmethod(lambda letter: r"\\.\PHYSICALDRIVE2"),
+    _set_extents(monkeypatch, [r"\\.\PHYSICALDRIVE1", r"\\.\PHYSICALDRIVE2"])
+
+    assert drives.physical_drive_for_path(r"D:\a.iso") is None
+
+
+def test_disk_relation_same_disk(monkeypatch):
+    from core import drives
+
+    _set_extents(monkeypatch, [_TARGET])
+
+    assert (
+        drives.disk_relation(r"D:\x.iso", _TARGET)
+        is drives.DiskRelation.SAME_DISK
     )
 
-    assert drives.image_on_target_disk(r"D:\x.iso", r"\\.\PHYSICALDRIVE2")
-    # Device paths are case-insensitive on Windows.
+
+def test_disk_relation_different_disk(monkeypatch):
+    from core import drives
+
+    _set_extents(monkeypatch, [r"\\.\PHYSICALDRIVE3"])
+
+    assert (
+        drives.disk_relation(r"D:\x.iso", _TARGET)
+        is drives.DiskRelation.DIFFERENT_DISK
+    )
+
+
+def test_disk_relation_unknown_local_mapping(monkeypatch):
+    """An unmappable *local* volume is UNKNOWN, never "different"."""
+    from core import drives
+
+    _set_extents(monkeypatch, None)
+
+    assert (
+        drives.disk_relation(r"D:\x.iso", _TARGET)
+        is drives.DiskRelation.UNKNOWN
+    )
+
+
+def test_disk_relation_mapping_permission_failure_is_unknown(monkeypatch):
+    from core import drives
+
+    _set_extents(monkeypatch, OSError("access denied"))
+
+    assert (
+        drives.disk_relation(r"D:\x.iso", _TARGET)
+        is drives.DiskRelation.UNKNOWN
+    )
+
+
+def test_disk_relation_unc_source_is_allowed(monkeypatch):
+    """Network shares are genuinely elsewhere: do not block every image."""
+    from core import drives
+
+    calls = _set_extents(monkeypatch, [_TARGET])
+
+    assert (
+        drives.disk_relation(r"\\server\share\x.iso", _TARGET)
+        is drives.DiskRelation.DIFFERENT_DISK
+    )
+    assert calls == [], "a UNC path needs no local volume mapping"
+
+
+def test_disk_relation_mapped_network_drive_is_allowed(monkeypatch):
+    from core import drives
+
+    calls = _set_extents(monkeypatch, [_TARGET])
+    monkeypatch.setattr(drives, "_drive_is_remote", lambda letter: True)
+
+    assert (
+        drives.disk_relation(r"Z:\x.iso", _TARGET)
+        is drives.DiskRelation.DIFFERENT_DISK
+    )
+    assert calls == [], "a mapped network drive must not be mapped to a disk"
+
+
+def test_disk_relation_extended_unc_path_is_allowed(monkeypatch):
+    from core import drives
+
+    _set_extents(monkeypatch, [_TARGET])
+
+    assert (
+        drives.disk_relation(r"\\?\UNC\server\share\x.iso", _TARGET)
+        is drives.DiskRelation.DIFFERENT_DISK
+    )
+
+
+def test_disk_relation_extended_local_path_is_mapped(monkeypatch):
+    from core import drives
+
+    seen = _set_extents(monkeypatch, [_TARGET])
+
+    assert (
+        drives.disk_relation(r"\\?\D:\x.iso", _TARGET)
+        is drives.DiskRelation.SAME_DISK
+    )
+    assert seen == ["D"]
+
+
+def test_disk_relation_multiple_extents_overlap(monkeypatch):
+    """A volume spanning disks counts as same-disk if ANY extent matches."""
+    from core import drives
+
+    _set_extents(
+        monkeypatch,
+        [r"\\.\PHYSICALDRIVE1", _TARGET, r"\\.\PHYSICALDRIVE5"],
+    )
+
+    assert (
+        drives.disk_relation(r"D:\x.iso", _TARGET)
+        is drives.DiskRelation.SAME_DISK
+    )
+
+
+def test_disk_relation_non_physical_target_is_not_applicable(monkeypatch):
+    from core import drives
+
+    calls = _set_extents(monkeypatch, [_TARGET])
+
+    assert (
+        drives.disk_relation(r"D:\x.iso", r"C:\temp\fake-drive.bin")
+        is drives.DiskRelation.DIFFERENT_DISK
+    )
+    assert calls == []
+
+
+def test_image_on_target_disk_is_strict(monkeypatch):
+    from core import drives
+
+    _set_extents(monkeypatch, [_TARGET])
+
+    assert drives.image_on_target_disk(r"D:\x.iso", _TARGET)
+    # Case-insensitive device paths.
     assert drives.image_on_target_disk(r"D:\x.iso", r"\\.\physicaldrive2")
     assert not drives.image_on_target_disk(r"D:\x.iso", r"\\.\PHYSICALDRIVE3")
-    # A network source cannot be placed on a physical drive: unknown, not "yes".
-    assert not drives.image_on_target_disk(
-        r"\\server\share\x.iso", r"\\.\PHYSICALDRIVE2"
-    )
+    # Unknown is not proof of "yes" for this strict helper.
+    _set_extents(monkeypatch, None)
+    assert not drives.image_on_target_disk(r"D:\x.iso", _TARGET)
     assert not drives.image_on_target_disk(r"D:\x.iso", "")

@@ -260,21 +260,30 @@ class UsbWriter(QThread):
         validate_handle(handle, self.target_identity, operation="write")
 
     def _source_on_target_problem(self) -> str | None:
-        """Refuse an image stored on the drive this write will erase.
+        """Refuse an image that may live on the drive this write will erase.
 
         File-copy mode runs ``diskpart clean`` before the image is read, so
-        a source on the target would be destroyed first. Raw mode is usually
-        saved by the volume locks, but the explicit check gives a clear
-        early error instead of a sharing violation.
+        a source on the target would be destroyed first.  An *unknown*
+        mapping for a local source is treated like a possible match: "could
+        not check" is not "different".  Network sources are genuinely
+        elsewhere and are allowed.
         """
         try:
-            from core.drives import image_on_target_disk
+            from core.drives import DiskRelation, disk_relation
 
-            if image_on_target_disk(self.iso_path, self.drive_path):
+            relation = disk_relation(self.iso_path, self.drive_path)
+            if relation is DiskRelation.SAME_DISK:
                 return (
                     "the source image is stored on the target drive and "
                     "would be erased before it could be read; copy the "
                     "image to another location first"
+                )
+            if relation is DiskRelation.UNKNOWN:
+                return (
+                    "could not determine which physical drive holds the "
+                    "source image, so the target cannot be proven safe to "
+                    "erase; move the image to a local drive or a network "
+                    "share and retry"
                 )
         except Exception:
             logger.debug("source/target check failed", exc_info=True)

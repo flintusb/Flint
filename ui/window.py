@@ -3771,21 +3771,32 @@ class MainWindow(QMainWindow):
     def _refuse_if_source_on_target(
         self, image: str, drive: dict[str, Any] | None
     ) -> bool:
-        """Refuse an image stored on the drive it is about to erase.
+        """Refuse an image that may live on the drive it is about to erase.
 
         File-copy writes repartition the target before reading the image, so
-        the source would be destroyed first. Returns True when refused.
+        the source would be destroyed first.  A local source whose disk
+        cannot be mapped is refused too ("could not check" is not
+        "different"); a network source is allowed. Returns True when
+        refused.
         """
         if not image or not drive:
             return False
-        from core.drives import image_on_target_disk
+        from core.drives import DiskRelation, disk_relation
 
-        if image_on_target_disk(
+        relation = disk_relation(
             image, str(drive.get("physical_path") or "")
-        ):
+        )
+        if relation is DiskRelation.SAME_DISK:
             self._progress.set_error(
                 "The image is stored on the target drive \u2014 copy it "
                 "elsewhere first: the drive is about to be erased."
+            )
+            return True
+        if relation is DiskRelation.UNKNOWN:
+            self._progress.set_error(
+                "Could not determine which drive holds the image \u2014 "
+                "refusing to erase the target. Move the image to a local "
+                "drive or a network share and retry."
             )
             return True
         return False

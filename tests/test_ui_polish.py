@@ -302,6 +302,40 @@ def test_retire_keeps_a_running_oldest_thread_alive(qapp, tmp_path):
         w._shutdown()
 
 
+def test_source_on_target_guard_refuses_same_and_unknown(
+    qapp, tmp_path, monkeypatch
+):
+    from core import drives
+
+    w = _make_window(qapp, tmp_path)
+    drive = {"physical_path": r"\\.\PHYSICALDRIVE3", "model": "Stick"}
+    try:
+        monkeypatch.setattr(
+            drives,
+            "disk_relation",
+            lambda image, target: drives.DiskRelation.SAME_DISK,
+        )
+        assert w._refuse_if_source_on_target(r"C:\x.iso", drive) is True
+        assert "stored on the target drive" in w._progress.message
+
+        monkeypatch.setattr(
+            drives,
+            "disk_relation",
+            lambda image, target: drives.DiskRelation.UNKNOWN,
+        )
+        assert w._refuse_if_source_on_target(r"C:\x.iso", drive) is True
+        assert "Could not determine" in w._progress.message
+
+        monkeypatch.setattr(
+            drives,
+            "disk_relation",
+            lambda image, target: drives.DiskRelation.DIFFERENT_DISK,
+        )
+        assert w._refuse_if_source_on_target(r"C:\x.iso", drive) is False
+    finally:
+        w._shutdown()
+
+
 def test_boot_layout_label_prefers_gpt_over_protective_mbr():
     """Every GPT disk has a protective MBR: the label must not call it a
     hybrid "GPT + MBR" layout."""
