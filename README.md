@@ -65,8 +65,9 @@ write.*
   pattern is always confirmed by reading the drive back.
 - **Checksum sidecars** — a `.sha256` file next to your image is validated
   before flashing; a mismatch blocks the write.
-- **Flash history** — every operation is logged with an exportable report.
-- **Headless mode** — every feature is also a CLI command — `list`, `flash`,
+- **Flash history** — every write, wipe, backup and clone is logged with an exportable report.
+- **Headless mode** — flashing, verification, wiping, backup, clone, queue, fleet and
+  deploy are also CLI commands — `list`, `flash`,
   `verify`, `scan`, `wipe`, `backup`, `clone`, `queue`, `flash-all`,
   `deploy`, `report`,
   `doctor`, `completions` — with machine-readable output and documented exit
@@ -150,7 +151,7 @@ flintw         # desktop app, no console window
 flint --help   # same overview (flint help <command> for details)
 ```
 
-pip pulls in PyQt6, psutil, pywin32, and wmi as dependencies. On first run
+pip pulls in PyQt6, psutil, pywin32, wmi and zstandard as dependencies. On first run
 Flint prompts for administrator privileges automatically. The native writer
 extension is compiled into the wheel for full write performance.
 
@@ -503,7 +504,7 @@ Flint/
 ├── ui/                   # PyQt6 GUI
 │   ├── window.py         # Main window
 │   ├── dialogs.py, style.py, chamfer.py
-│   ├── reference.html    # Embedded in-app reference (bundled into the exe)
+│   ├── reference.html    # UI reference, opened from the ⋯ menu (bundled into the exe)
 │   └── flint.ico
 ├── tests/                # pytest suite (unit + pytest-qt)
 ├── scripts/

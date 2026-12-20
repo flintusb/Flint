@@ -71,11 +71,16 @@ def test_settings_page_reachable_from_nav(qapp, tmp_path):
         w._shutdown()
 
 
-def test_dots_menu_has_only_settings(qapp, tmp_path):
+def test_dots_menu_entries(qapp, tmp_path):
     w = _make_window(qapp, tmp_path)
     try:
         texts = [a.text() for a in w._build_dots_menu().actions()]
-        assert texts == ["Settings", "", "Check for updates\u2026"]
+        assert texts == [
+            "Settings",
+            "UI reference",
+            "",
+            "Check for updates\u2026",
+        ]
     finally:
         w._shutdown()
 

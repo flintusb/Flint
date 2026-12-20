@@ -42,6 +42,23 @@ def _log(message: str) -> None:
     logger.info(message)
 
 
+def _require_64_bit() -> bool:
+    """Refuse a 32-bit interpreter with a clear message.
+
+    Flint is documented as 64-bit only: raw disk handles are pointer-sized
+    and the ctypes signatures assume it.  A 32-bit Python would import fine
+    and then fail deep inside a write, so check up front.
+    """
+    if sys.maxsize > 2**32:
+        return True
+    print(
+        "error: Flint requires 64-bit Windows (this is a 32-bit Python "
+        "interpreter).",
+        file=sys.stderr,
+    )
+    return False
+
+
 def _install_crash_logging() -> None:
     try:
         os.makedirs(os.path.dirname(_CRASH_PATH), exist_ok=True)
@@ -303,6 +320,8 @@ def _run_gui() -> int:
     global logger
     global _server_global
 
+    if not _require_64_bit():
+        return 1
     try:
         from PyQt6.QtCore import QTimer
         from PyQt6.QtNetwork import QLocalServer, QLocalSocket
@@ -428,6 +447,8 @@ def main(argv: list[str] | None = None) -> int:
       the CLI and can never silently open a window.
     """
     args = list(sys.argv[1:] if argv is None else argv)
+    if not _require_64_bit():
+        return 1
     # Route on the non-global arguments only: '--json launch' etc. still
     # mean "open the app" (the GUI ignores global output flags).
     routed = [a for a in args if a not in ("--cli", "--json", "--quiet")]

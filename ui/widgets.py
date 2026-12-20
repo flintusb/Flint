@@ -125,6 +125,11 @@ _HELP_TIPS = {
         "the highest throughput; writes fall back to the Python writer "
         "when it is not built."
     ),
+    "native_writer": (
+        "Use the compiled Win32 writer (unbuffered, sector-aligned "
+        "CreateFile/WriteFile) for raw writes instead of the Python write "
+        "loop. Falls back automatically when the extension is not built."
+    ),
     "persistence": (
         "Keeps changes across reboots on Linux live sticks (Ubuntu "
         "casper-rw / Debian live persistence.conf); needs an ext4 "
@@ -1574,6 +1579,8 @@ class DriveChip(ChamferPanel):
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("driveChip")
+        self.setAccessibleName("Drive")
+        self.setAccessibleDescription("Open the drive picker")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
@@ -1602,6 +1609,8 @@ class NavItem(QFrame):
         super().__init__()
         self._text = text
         self.setObjectName("navItem")
+        self.setAccessibleName(text)
+        self.setAccessibleDescription(f"Navigate to {text}")
         self.setProperty("on", active)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)

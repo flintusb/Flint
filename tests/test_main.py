@@ -115,6 +115,17 @@ def test_gui_main_always_starts_gui(monkeypatch):
     assert calls == [1]
 
 
+def test_32_bit_interpreter_is_refused(monkeypatch, capsys):
+    """The documented 64-bit-only support is enforced, not just written."""
+    monkeypatch.setattr(main.sys, "maxsize", 2**31)
+    calls = _stub_gui(monkeypatch)
+
+    assert main.main([]) == 1
+
+    assert "64-bit" in capsys.readouterr().err
+    assert calls == []
+
+
 # --- elevation --------------------------------------------------------------
 
 

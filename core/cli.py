@@ -476,8 +476,8 @@ _COMMAND_HELP: dict[str, str] = {
         "flint verify --drive <serial|letter|path>\n"
         "             [--sha256 <hex> --image <file>]\n"
         "  Verify a drive. Without --sha256 it is a read-only bad-block scan\n"
-        "  of the whole drive. With --sha256 the digest covers only the image\n"
-        "  bytes, so --image is required to know how many bytes to compare.\n"
+        "  of the whole drive. With --sha256 and --image only the image's\n"
+        "  byte range is compared; without --image the whole drive is hashed.\n"
         "  Example: flint verify --drive E: --sha256 0a4b8c… --image C:\\images\\ubuntu-24.04.iso\n"
     ),
     "wipe": (
@@ -1957,6 +1957,24 @@ def _cmd_flash(opts: dict[str, object]) -> int:
             if bypass_error:
                 return _result("fail", bypass_error, EXIT_USAGE)
         write_mode = _effective_write_mode(opts, write_image)
+        if str(write_mode).strip().lower() in (
+            "filecopy",
+            "file-copy",
+            "file copy",
+        ):
+            from core.diskpart import resolve_write_mode
+
+            try:
+                if resolve_write_mode(write_mode, write_image) != "filecopy":
+                    _eprint(
+                        "note: hybrid image detected \u2014 writing raw (DD); "
+                        "file copy was ignored to preserve the boot record"
+                    )
+            except Exception:
+                logger.debug(
+                    "could not resolve write mode for hybrid note",
+                    exc_info=True,
+                )
         filesystem = str(opts.get("filesystem", "fat32"))
         fat32_problem = _fat32_preflight(write_image, filesystem, write_mode)
         if fat32_problem:
@@ -2021,7 +2039,7 @@ def _cmd_flash(opts: dict[str, object]) -> int:
     return _result("ok", "flashed and verified", EXIT_OK)
 
 
-def _cmd_verify_raw(path: str, size: int, expected: str) -> int:
+def _cmd_verify_raw(path: str, size: int | None, expected: str) -> int:
     from core.verify import VerifyWorker
 
     worker = VerifyWorker(path, expected, size)
@@ -2055,20 +2073,15 @@ def _cmd_verify(opts: dict[str, object]) -> int:
             c not in "0123456789abcdefABCDEF" for c in expected
         ):
             return _result("fail", "--sha256 must be a 64-hex digest", EXIT_USAGE)
-        # The digest covers only the image bytes, so the drive must be
-        # sized to the image (not the whole disk, which is usually larger
-        # and would never match). Derive the byte count from --image.
         image = str(opts.get("image", ""))
-        if not image:
-            return _result(
-                "fail",
-                "--sha256 requires --image <file> so the byte range to "
-                "verify is known",
-                EXIT_USAGE,
-            )
-        if not os.path.isfile(image):
-            return _result("fail", "--image file not found", EXIT_USAGE)
-        size = os.path.getsize(image)
+        if image:
+            if not os.path.isfile(image):
+                return _result("fail", "--image file not found", EXIT_USAGE)
+            size = os.path.getsize(image)
+        else:
+            # No image: hash the whole drive, exactly like the GUI's
+            # pasted-digest mode.
+            size = None
     else:
         # No digest: read-only bad-block scan of the whole drive.
         from core.verify import verify_device
@@ -2138,7 +2151,41 @@ def _cmd_wipe(opts: dict[str, object]) -> int:
         method=method,
         target_identity=_identity_of(drive),
     )
+    wipe_verify: tuple[bool, str] | None = None
+
+    def _record_verify(ok: bool, detail: str) -> None:
+        nonlocal wipe_verify
+        wipe_verify = (ok, detail)
+
+    worker.verified.connect(_record_verify)
+    started = time.monotonic()
     ok, message = _run_worker(worker)
+    # A destructive CLI wipe belongs in the audit history exactly like the
+    # GUI's wipe and the CLI flash/backup/clone records. Best effort: the
+    # wipe already happened, a failed log write must not turn it into a
+    # failure.
+    try:
+        from core.history import append_audited_history
+
+        append_audited_history(
+            {
+                "timestamp": datetime.now()
+                .astimezone()
+                .isoformat(timespec="seconds"),
+                "operation": "wipe",
+                "success": bool(ok),
+                "iso": "\u2014 wipe \u2014",
+                "drive": drive.get("model") or drive.get("name") or "unknown",
+                "drive_serial": _serial_of(drive),
+                "physical_path": drive.get("physical_path"),
+                "duration": round(time.monotonic() - started, 1),
+                "verified": bool(wipe_verify and wipe_verify[0]),
+                "wipe_verified": wipe_verify[1] if wipe_verify else "not run",
+                "error": None if ok else message,
+            }
+        )
+    except Exception:
+        logger.debug("failed to record wipe history", exc_info=True)
     if not ok:
         return _result(
             "canceled" if message == "cancelled" else "fail",
@@ -2398,6 +2445,8 @@ def _cmd_queue(opts: dict[str, object]) -> int:
     )
     verify = bool(opts.get("verify")) or _env_flag("FLINT_VERIFY")
     bypass_tpm = bool(opts.get("bypass-tpm"))
+    filesystem = str(opts.get("filesystem", "fat32"))
+    partition_scheme = str(opts.get("partition-scheme", "auto"))
     if opts.get("dry-run"):
         _eprint("DRY RUN — would flash queue:")
         _eprint(f"  drive: {drive.get('model') or drive.get('name')} ({drive['physical_path']})")
@@ -2407,6 +2456,8 @@ def _cmd_queue(opts: dict[str, object]) -> int:
             _eprint(f"    {i}. {img} [{_effective_write_mode(opts, img)}]")
         _eprint(f"  verify: {verify}")
         _eprint(f"  bypass-tpm: {bypass_tpm}")
+        _eprint(f"  partition-scheme: {partition_scheme}")
+        _eprint(f"  filesystem: {filesystem}")
         return _result("ok", "dry run — no changes made", EXIT_OK)
     for index, image in enumerate(images, 1):
         _eprint(f"--- queue {index}/{len(images)}: {os.path.basename(image)}")
@@ -2431,7 +2482,7 @@ def _cmd_queue(opts: dict[str, object]) -> int:
             if problem:
                 return _result("fail", problem, EXIT_USAGE)
             fat32_problem = _fat32_preflight(
-                write_image, "fat32", write_mode
+                write_image, filesystem, write_mode
             )
             if fat32_problem:
                 return _result("fail", fat32_problem, EXIT_USAGE)
@@ -2439,6 +2490,8 @@ def _cmd_queue(opts: dict[str, object]) -> int:
                 write_image,
                 drive["physical_path"],
                 letters=letters,
+                partition_scheme=partition_scheme,
+                filesystem=filesystem,
                 write_mode=write_mode,
                 verify_after_write=verify,
                 bypass_tpm=bypass_tpm,
@@ -2522,6 +2575,8 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
     session = FleetSession(images=images)
     skip = bool(opts.get("skip-flashed"))
     verify = bool(opts.get("verify")) or _env_flag("FLINT_VERIFY")
+    filesystem = str(opts.get("filesystem", "fat32"))
+    partition_scheme = str(opts.get("partition-scheme", "auto"))
     if opts.get("dry-run"):
         _eprint("DRY RUN — would flash fleet:")
         _eprint(f"  images: {len(images)}")
@@ -2532,6 +2587,8 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
         _eprint(f"  parallel: {parallel}")
         _eprint(f"  verify: {verify}")
         _eprint(f"  bypass-tpm: {bool(opts.get('bypass-tpm'))}")
+        _eprint(f"  partition-scheme: {partition_scheme}")
+        _eprint(f"  filesystem: {filesystem}")
         return _result("ok", "dry run — no changes made", EXIT_OK)
     _eprint(
         f"fleet armed: {len(session.images)} image(s); flashing every "
@@ -2679,7 +2736,7 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                                     opts, write_image
                                 )
                                 problem = _fat32_preflight(
-                                    write_image, "fat32", write_mode
+                                    write_image, filesystem, write_mode
                                 )
                                 if problem:
                                     raise RuntimeError(problem)
@@ -2687,6 +2744,8 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                                     write_image,
                                     str(drive["physical_path"]),
                                     letters=letters,
+                                    partition_scheme=partition_scheme,
+                                    filesystem=filesystem,
                                     write_mode=write_mode,
                                     verify_after_write=verify,
                                     bypass_tpm=bool(opts.get("bypass-tpm")),
@@ -2774,7 +2833,7 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                         return _result("fail", problem, EXIT_FAIL)
                     write_mode = _effective_write_mode(opts, write_image)
                     problem = _fat32_preflight(
-                        write_image, "fat32", write_mode
+                        write_image, filesystem, write_mode
                     )
                     if problem:
                         session.mark_failed()
@@ -2783,6 +2842,8 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                         write_image,
                         str(drive["physical_path"]),
                         letters=letters,
+                        partition_scheme=partition_scheme,
+                        filesystem=filesystem,
                         write_mode=write_mode,
                         verify_after_write=verify,
                         bypass_tpm=bool(opts.get("bypass-tpm")),
@@ -2980,7 +3041,9 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                     save_manifest(path, manifest)
                     return _result("fail", problem, EXIT_USAGE)
                 write_mode = _effective_write_mode(opts, write_image)
-                problem = _fat32_preflight(write_image, "fat32", write_mode)
+                filesystem = str(opts.get("filesystem", "fat32"))
+                partition_scheme = str(opts.get("partition-scheme", "auto"))
+                problem = _fat32_preflight(write_image, filesystem, write_mode)
                 if problem:
                     manifest.state = "failed"
                     manifest.error = problem
@@ -2990,6 +3053,8 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                     write_image,
                     str(drive["physical_path"]),
                     letters=letters,
+                    partition_scheme=partition_scheme,
+                    filesystem=filesystem,
                     chunk_size=int(options.get("chunk_size", 8 * 1024 * 1024)),
                     verify_after_write=bool(options.get("verify_after_write", False)),
                     verify_sha256=bool(options.get("verify_sha256", True)),
@@ -3086,6 +3151,8 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
         selected.append(drive)
 
     verify = bool(opts.get("verify")) or _env_flag("FLINT_VERIFY")
+    filesystem = str(opts.get("filesystem", "fat32"))
+    partition_scheme = str(opts.get("partition-scheme", "auto"))
     if opts.get("dry-run"):
         _eprint("DRY RUN - would deploy:")
         _eprint(f"  images: {len(images)}")
@@ -3093,6 +3160,8 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
         _eprint(f"  parallel: {parallel}")
         _eprint(f"  verify: {verify}")
         _eprint(f"  write-mode: {_effective_write_mode(opts, images[0])}")
+        _eprint(f"  partition-scheme: {partition_scheme}")
+        _eprint(f"  filesystem: {filesystem}")
         _eprint(f"  bypass-tpm: {bool(opts.get('bypass-tpm'))}")
         return _result("ok", "dry run - no changes made", EXIT_OK)
 
@@ -3163,13 +3232,15 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
             if problem:
                 raise RuntimeError(problem)
             write_mode = _effective_write_mode(opts, write_image)
-            problem = _fat32_preflight(write_image, "fat32", write_mode)
+            problem = _fat32_preflight(write_image, filesystem, write_mode)
             if problem:
                 raise RuntimeError(problem)
             worker = UsbWriter(
                 write_image,
                 str(drive["physical_path"]),
                 letters=letters,
+                partition_scheme=partition_scheme,
+                filesystem=filesystem,
                 write_mode=write_mode,
                 verify_after_write=verify,
                 bypass_tpm=bool(opts.get("bypass-tpm")),
@@ -3653,6 +3724,8 @@ _COMMAND_OPTS: dict[str, frozenset[str]] = {
             "verify",
             "bypass-tpm",
             "write-mode",
+            "partition-scheme",
+            "filesystem",
             "dry-run",
             "quiet",
         }
@@ -3668,6 +3741,8 @@ _COMMAND_OPTS: dict[str, frozenset[str]] = {
             "verify",
             "bypass-tpm",
             "write-mode",
+            "partition-scheme",
+            "filesystem",
             "dry-run",
             "quiet",
         }
@@ -3687,6 +3762,8 @@ _COMMAND_OPTS: dict[str, frozenset[str]] = {
             "verify",
             "bypass-tpm",
             "write-mode",
+            "partition-scheme",
+            "filesystem",
             "dry-run",
             "quiet",
         }

@@ -145,6 +145,7 @@ def test_wipe_valid_method_dispatches(tmp_path, monkeypatch, capsys):
 
     def _capture_worker(worker):
         worker_used.append(worker.method)
+        worker.verified.emit(True, "zeros confirmed")
         return True, ""
 
     monkeypatch.setattr(cli, "_run_worker", _capture_worker)
@@ -153,6 +154,14 @@ def test_wipe_valid_method_dispatches(tmp_path, monkeypatch, capsys):
     )
     assert rc == cli.EXIT_OK
     assert worker_used == ["dod"]
+    from core.history import load_history
+
+    records = [e for e in load_history() if e.get("operation") == "wipe"]
+    assert records, "a destructive CLI wipe must be recorded"
+    assert records[-1]["success"] is True
+    assert records[-1]["verified"] is True
+    assert records[-1]["wipe_verified"] == "zeros confirmed"
+    assert records[-1]["drive_serial"] == "ABC1234"
 
 
 def test_backup_requires_out(tmp_path, monkeypatch, capsys):
@@ -394,18 +403,26 @@ def test_run_worker_emits_flint_progress_lines(monkeypatch, capsys):
     assert "FLINT" in err and "42.5MB/s ETA 0s" in err
 
 
-def test_verify_sha256_requires_image(monkeypatch, capsys):
-    """The digest covers only image bytes, so --image must be given to
-    know how many bytes to compare (whole-drive comparison of a larger
-    disk would never match the image digest)."""
+def test_verify_sha256_without_image_hashes_the_whole_drive(
+    monkeypatch, capsys
+):
+    """No --image: the whole drive is hashed, matching the GUI's pasted
+    digest mode (the CLI used to refuse what the GUI allowed)."""
     monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    calls: list[tuple] = []
+
+    def _fake_verify_raw(path, size, expected):
+        calls.append((path, size, expected))
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_cmd_verify_raw", _fake_verify_raw)
 
     rc = cli.main(
         ["--cli", "verify", "--drive", "E", "--sha256", "a" * 64]
     )
-    assert rc == cli.EXIT_USAGE
-    out = capsys.readouterr().out
-    assert "--image" in out
+
+    assert rc == cli.EXIT_OK
+    assert calls == [(r"\\.\PHYSICALDRIVE3", None, "a" * 64)]
 
 
 def test_verify_sha256_missing_image_file(monkeypatch, capsys):
@@ -947,10 +964,12 @@ def test_deploy_runs_one_image_to_multiple_targets(
     )
     monkeypatch.setattr(cli, "_detect_drives", lambda: [first, second])
     monkeypatch.setattr("core.paths.APP_DIR", tmp_path / "app")
-    started: list[str] = []
+    started: list[tuple[str, str, str]] = []
 
     def _fake_run(worker):
-        started.append(worker.target_fingerprint)
+        started.append(
+            (worker.target_fingerprint, worker.filesystem, worker.partition_scheme)
+        )
         return True, ""
 
     monkeypatch.setattr(cli, "_run_worker", _fake_run)
@@ -968,11 +987,18 @@ def test_deploy_runs_one_image_to_multiple_targets(
             "ARM",
             "--parallel",
             "2",
+            "--filesystem",
+            "ntfs",
+            "--partition-scheme",
+            "mbr",
         ]
     )
 
     assert rc == cli.EXIT_OK
-    assert sorted(started) == ["ABC1234", "DEF5678"]
+    assert sorted(started) == [
+        ("ABC1234", "ntfs", "mbr"),
+        ("DEF5678", "ntfs", "mbr"),
+    ]
     assert "deploy complete: 2 target(s) passed" in capsys.readouterr().out
     manifests = list((tmp_path / "app" / "jobs").glob("*.json"))
     assert len(manifests) == 2

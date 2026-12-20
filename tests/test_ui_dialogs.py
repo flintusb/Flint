@@ -319,6 +319,8 @@ def test_cancel_write_asks_for_confirmation(qapp, tmp_path, monkeypatch):
 
     try:
         w._writer = _Worker()  # type: ignore[assignment]
+        w._writing = True
+        w._cancel_btn.setEnabled(True)
         monkeypatch.setattr(
             "ui.window.dialogs.confirm",
             lambda parent, **kw: confirms.append(kw) or False,
@@ -335,9 +337,14 @@ def test_cancel_write_asks_for_confirmation(qapp, tmp_path, monkeypatch):
         )
         assert w._on_cancel_clicked() is True
         assert cancels
+        # Immediate feedback: the button is spent and the strip says the
+        # request is being processed.
+        assert not w._cancel_btn.isEnabled()
+        assert "Cancelling" in w._progress._title.text()
 
         confirms.clear()
         w._writer = None
+        w._writing = False
         assert w._on_cancel_clicked() is True
         assert not confirms, "an idle cancel must not ask for confirmation"
     finally:

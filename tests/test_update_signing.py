@@ -16,8 +16,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "update_signing.py"
 
-# TEST-ONLY public key. It is never trusted by the application
-# (core/update_keys.py is empty) and its private half was discarded.
+# TEST-ONLY public key. It is never trusted by the application (its key id
+# is not in core/update_keys.py) and its private half was discarded.
 _TEST_N = (
     "0x8e41441e0acb89cb46a04d0491bbe9047af18c71ded0482006d34c8283f5ce0f"
     "4e96e854f1aea79fe2c41ae8cdaf48cdea307ed869d5f54c2a7a32318e9b13a929"

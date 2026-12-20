@@ -169,19 +169,21 @@ python scripts/update_signing.py release `
 
 ## 7. What remains for production
 
+- [x] A real tag release attached the signed manifest assets: v2.1.9 ships
+  `flint-update.json` / `flint-update.json.sig`, the manifest verifies against
+  the pinned `flint-release-1` key, and the released `flint.exe` matches its
+  signed length and SHA-256 (verified 2026-12-20).
 - Confirm the private half of the pinned `flint-release-1` key is stored
   offline (or in the environment secret) and matches the public key in
   `core/update_keys.py`.
 - Do not claim the environment is reviewer-protected: it has no protection
   rules. The solo-maintainer limits are recorded in step 3.
-- Run a real tag release and verify the signed manifest assets are attached
-  and verify against the pinned key.
 - Authenticode-sign `flint.exe` separately if a code-signing certificate is
   available. Without it, releases are unsigned and may show SmartScreen.
 
-Until the pinned key and the tag release are verified end to end, the
-updater remains untrusted and fails closed. Local self-checks do not count as
-production signing validation.
+The signed-update chain is verified end to end; the remaining items are key
+custody and code signing. Local self-checks alone would not have counted as
+production validation.
 
 ## 8. Solo-maintainer repository controls
 

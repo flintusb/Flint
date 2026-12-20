@@ -120,7 +120,7 @@ def test_help_buttons_have_specific_tooltips(qapp, tmp_path):
         assert len(buttons) == 11
         tips = [b.tip_text() for b in buttons]
         assert all(tips), "every help button must carry a tip"
-        assert len(set(tips)) == 10, "exactly one tip is shared (buffer size)"
+        assert len(set(tips)) == 11, "every help button has its own tip"
         joined = " ".join(tips)
         for keyword in (
             "GPT",

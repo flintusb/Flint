@@ -506,6 +506,7 @@ mbr = os.path.join(d, "bootable-mbr.bin")
 open(mbr, "wb").write(b"\x00" * 510 + b"\x55\xaa")
 import ui.window as uw
 
+_ORIG_PROBE_BOOTABILITY = uw.probe_bootability
 uw.probe_bootability = lambda path: {
     "gpt": False, "mbr_signature": True,
     "efi_partition": False, "error": None,
@@ -766,6 +767,7 @@ check("single-instance guard")
 faulthandler.cancel_dump_traceback_later()
 _dialogs_mod.completion = _ORIG_COMPLETION
 _dialogs_mod.inform = _ORIG_INFORM
+uw.probe_bootability = _ORIG_PROBE_BOOTABILITY
 kinds = [p[0] for p in _POPUPS]
 assert "success" in kinds and "warning" in kinds and "error" in kinds, kinds
 assert any(p[1] == "Verification passed" for p in _POPUPS)

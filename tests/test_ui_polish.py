@@ -302,6 +302,48 @@ def test_retire_keeps_a_running_oldest_thread_alive(qapp, tmp_path):
         w._shutdown()
 
 
+def test_boot_layout_label_prefers_gpt_over_protective_mbr():
+    """Every GPT disk has a protective MBR: the label must not call it a
+    hybrid "GPT + MBR" layout."""
+    from ui.window import MainWindow
+
+    assert (
+        MainWindow._boot_layout_label(
+            {"gpt": True, "mbr_signature": True, "efi_partition": False}
+        )
+        == "GPT (UEFI)"
+    )
+    assert (
+        MainWindow._boot_layout_label(
+            {"gpt": False, "mbr_signature": True, "efi_partition": False}
+        )
+        == "MBR (legacy)"
+    )
+    assert (
+        MainWindow._boot_layout_label(
+            {"gpt": False, "mbr_signature": False, "efi_partition": True}
+        )
+        == "MBR (bootable)"
+    )
+    assert MainWindow._boot_layout_label({}) == "no boot signature"
+
+
+def test_ui_reference_is_reachable_from_the_dots_menu(qapp, tmp_path):
+    import os
+
+    w = _make_window(qapp, tmp_path)
+    try:
+        path = w._reference_path()
+        assert path is not None
+        assert os.path.isfile(path)
+        assert path.endswith("reference.html")
+
+        texts = [action.text() for action in w._build_dots_menu().actions()]
+        assert "UI reference" in texts
+    finally:
+        w._shutdown()
+
+
 def test_fake_capacity_probe_is_confirmed_and_read_only(
     qapp, tmp_path, monkeypatch
 ):

@@ -1489,7 +1489,9 @@ class MainWindow(QMainWindow):
         self._reflash_btn = QPushButton("Flash again")
         self._reflash_btn.setObjectName("ghost")
         self._reflash_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._reflash_btn.setToolTip("Write the same image to this drive again")
+        self._reflash_btn.setToolTip(
+            "Flash the currently selected image to this drive again"
+        )
         self._eject_btn = QPushButton("Eject drive")
         self._eject_btn.setObjectName("ghost")
         self._eject_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1520,12 +1522,34 @@ class MainWindow(QMainWindow):
         settings_action = menu.addAction("Settings")
         assert settings_action is not None
         settings_action.triggered.connect(lambda: self._on_nav_clicked(3))
+        reference_action = menu.addAction("UI reference")
+        assert reference_action is not None
+        reference_action.triggered.connect(self._show_reference)
         menu.addSeparator()
         update_action = menu.addAction("Check for updates\u2026")
         assert update_action is not None
         update_action.setEnabled(self._update_checker is None)
         update_action.triggered.connect(self._on_check_updates_clicked)
         return menu
+
+    @staticmethod
+    def _reference_path() -> str | None:
+        """The bundled UI reference HTML, or None when it is absent."""
+        if getattr(sys, "frozen", False):
+            base = getattr(sys, "_MEIPASS", "")
+            path = os.path.join(base, "ui", "reference.html") if base else ""
+        else:
+            path = str(Path(__file__).resolve().parent / "reference.html")
+        return path if path and os.path.isfile(path) else None
+
+    def _show_reference(self) -> None:
+        path = self._reference_path()
+        if path is None:
+            self._progress.set_warning(
+                "The UI reference is not available in this build"
+            )
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _show_dots_menu(self) -> None:
         # U10: the menu is navigation, not a resumable side path — it used
@@ -1929,7 +1953,9 @@ class MainWindow(QMainWindow):
 
         hint = QLabel(
             "Rereads the selected drive and compares it against the "
-            "image on disk."
+            "image on disk. This checks a drive that is already written; "
+            "\u201cVerify after write\u201d on the Write page checks during "
+            "flashing."
         )
         hint.setProperty("colorRole", "muted")
         hint.setWordWrap(True)
@@ -2965,6 +2991,7 @@ class MainWindow(QMainWindow):
         col.addWidget(hint)
 
         self._target_card = DriveChip()
+        self._target_card.setAccessibleName("Target drive")
         self._target_card.setObjectName("driveCard")
         self._target_card.setCursor(Qt.CursorShape.PointingHandCursor)
         self._target_card.clicked.connect(self._show_drive_picker)
@@ -3260,7 +3287,7 @@ class MainWindow(QMainWindow):
         native_row.addWidget(self._native_toggle)
         native_row.addWidget(native_label)
         native_row.addWidget(
-            self._help_button(_HELP_TIPS["chunk_size_mb"])
+            self._help_button(_HELP_TIPS["native_writer"])
         )
         native_row.addStretch()
         body_col.addLayout(native_row)
@@ -3892,6 +3919,11 @@ class MainWindow(QMainWindow):
             self._backup_worker.cancel()
         if self._clone_worker is not None:
             self._clone_worker.cancel()
+        self._cancel_btn.setEnabled(False)
+        if self._writing:
+            # Acknowledge the request: the worker stops at its next
+            # checkpoint, which can take a moment on a large chunk.
+            self._progress.set_phase("Cancelling")
         return True
 
     def _on_cancel_shortcut(self) -> None:
@@ -4694,6 +4726,7 @@ class MainWindow(QMainWindow):
         letter = drive.get("letter") or "no drive letter"
         method_text = {
             "zero": "replace every byte with zeros",
+            "random": "replace every byte with random data",
             "nist": "replace every byte with random data",
             "dod": "overwrite every byte three times (zeros, ones, "
             "random \u2014 DoD 5220.22-M)",
@@ -4931,7 +4964,7 @@ class MainWindow(QMainWindow):
             self,
             "Add images to the queue",
             "",
-            "Disk images (*.iso *.img);;All files (*)",
+            "Disk images (*.iso *.img *.bin);;All files (*)",
         )
         existing = set(self._queue_images())
         added_compressed = False
@@ -6210,6 +6243,9 @@ class MainWindow(QMainWindow):
                 f"Copy {src_name} onto {dst_name}.\n\n"
                 f"{dst_name} is erased completely \u2014 every byte is "
                 f"replaced with the source contents.\n\n"
+                f"The rest of {dst_name}'s capacity is zero-filled and the "
+                f"whole target is verified, so the time needed scales with "
+                f"the target size, not the source size.\n\n"
                 f"{self._confirm_text(target)}"
             ),
             accept="Erase & clone",
@@ -6534,6 +6570,22 @@ class MainWindow(QMainWindow):
             )
         return message
 
+    @staticmethod
+    def _boot_layout_label(probe: dict[str, Any]) -> str:
+        """Human label for the boot-layout probe.
+
+        GPT wins over the MBR signature: every GPT disk carries a
+        protective MBR with the 0x55AA signature, so checking the signature
+        first labelled every UEFI stick "GPT + MBR".
+        """
+        if probe.get("gpt"):
+            return "GPT (UEFI)"
+        if probe.get("mbr_signature"):
+            return "MBR (legacy)"
+        if probe.get("efi_partition"):
+            return "MBR (bootable)"
+        return "no boot signature"
+
     def _set_last_report(self, report: dict[str, Any] | None) -> None:
         """Publish the report Copy report will offer (``None`` hides it)."""
         self._last_report = report
@@ -6620,17 +6672,7 @@ class MainWindow(QMainWindow):
             try:
                 probe = probe_bootability(self._drive_path_for(target) or "")
                 boot_status = str(probe.get("status") or "warning")
-                if probe.get("gpt") and probe.get("mbr_signature"):
-                    layout = "GPT + MBR"
-                elif probe.get("gpt"):
-                    layout = "GPT (UEFI)"
-                elif probe.get("mbr_signature"):
-                    layout = "MBR (legacy)"
-                elif probe.get("efi_partition"):
-                    layout = "MBR (bootable)"
-                else:
-                    layout = "no boot signature"
-                boot = layout
+                boot = self._boot_layout_label(probe)
             except Exception:
                 logger.exception("probe_bootability failed")
                 boot = "unknown"
