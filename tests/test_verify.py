@@ -526,3 +526,58 @@ def test_verify_device_scan_full_drive_with_source(tmp_path):
     assert result["ok"] is True
     assert result["drive_size"] == len(payload)
     assert result["digest"] == hashlib.sha256(payload).hexdigest()
+
+
+# --- sector padding of the final read (real hardware: error 87) -----------
+
+
+def _strict_device_read(monkeypatch):
+    """read_bytes_retry that rejects non-sector-aligned lengths, like a raw
+    device (observed on USB hardware: a 123-byte tail read fails with 87)."""
+    requested: list[int] = []
+    real_read = verify.read_bytes_retry
+
+    def strict_read(handle, count, retries=3, is_cancelled=None):
+        requested.append(count)
+        if count % 4096:
+            raise OSError("read failed: 87")
+        return real_read(
+            handle, count, retries=retries, is_cancelled=is_cancelled
+        )
+
+    monkeypatch.setattr(verify, "read_bytes_retry", strict_read)
+    return requested
+
+
+def test_verify_device_pads_the_final_partial_read(tmp_path, monkeypatch):
+    """A non-sector-aligned image must still verify: the final read is padded
+    and trimmed instead of failing as one unreadable sector."""
+    payload = random.randbytes(64 * 1024 + 123)
+    image = tmp_path / "image.iso"
+    image.write_bytes(payload)
+    device = tmp_path / "device.bin"
+    device.write_bytes(payload + b"\x00" * 8192)
+    requested = _strict_device_read(monkeypatch)
+
+    result = verify.verify_device(
+        str(device), source_iso=str(image), chunk_size=8 * 1024 * 1024
+    )
+
+    assert result["ok"] is True
+    assert result["bad_sectors"] == []
+    assert result["mismatches"] == []
+    assert result["digest"] == hashlib.sha256(payload).hexdigest()
+    assert requested and all(count % 4096 == 0 for count in requested)
+
+
+def test_hash_drive_pads_the_final_partial_read(tmp_path, monkeypatch):
+    payload = random.randbytes(32 * 1024 + 7)
+    drive = tmp_path / "drive.bin"
+    drive.write_bytes(payload + b"\x00" * 8192)
+    requested = _strict_device_read(monkeypatch)
+
+    ok, digest = verify.hash_drive(str(drive), len(payload))
+
+    assert ok is True
+    assert digest == hashlib.sha256(payload).hexdigest()
+    assert requested and all(count % 4096 == 0 for count in requested)

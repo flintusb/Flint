@@ -36,6 +36,23 @@ def _device_size(handle: Any) -> int:
         return 0
 
 
+def _read_len(count: int, done: int, device_size: int) -> int:
+    """Sector-aligned read length covering *count* bytes starting at *done*.
+
+    Raw devices reject reads whose length is not a multiple of the sector
+    size (observed on real USB hardware: a 123-byte tail read returned
+    ERROR_INVALID_PARAMETER while a 4096-byte read at the same offset
+    succeeded).  The final partial chunk of an image is therefore read
+    padded and trimmed afterwards.  The clamp keeps the padded read inside
+    the device; because a device size and every progress value here are
+    sector multiples, the clamped length stays aligned.
+    """
+    padded = (count + SECTOR_SIZE - 1) // SECTOR_SIZE * SECTOR_SIZE
+    if device_size > 0:
+        padded = min(padded, device_size - done)
+    return max(padded, count)
+
+
 def compute_sha256(
     path: str,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -169,7 +186,10 @@ def verify_device(
                 count = min(chunk_size, verify_size - done)
                 try:
                     data = read_bytes_retry(
-                        handle, count, retries=retries, is_cancelled=is_cancelled
+                        handle,
+                        _read_len(count, done, size),
+                        retries=retries,
+                        is_cancelled=is_cancelled,
                     )
                 except _Cancelled:
                     result["error"] = "cancelled"
@@ -199,6 +219,9 @@ def verify_device(
                 if len(data) == 0:
                     result["error"] = "read-back ended before the image"
                     return result
+                # The read may have been padded to a whole sector; only the
+                # requested bytes belong to the image.
+                data = data[:count]
                 nread = len(data)
                 digest.update(data)
                 if iso_file is not None and (
@@ -366,13 +389,20 @@ def hash_drive(
         digest = hashlib.sha256()
         remaining = size
         done = 0
+        capacity = _device_size(handle)
         while remaining > 0:
             if is_cancelled is not None and is_cancelled():
                 return False, "cancelled"
             count = min(CHUNK, remaining)
-            data = read_bytes_retry(handle, count, retries=3, is_cancelled=is_cancelled)
+            data = read_bytes_retry(
+                handle,
+                _read_len(count, done, capacity),
+                retries=3,
+                is_cancelled=is_cancelled,
+            )
             if data is None or len(data) == 0:
                 return False, f"drive read-back ended at byte {done:,}"
+            data = data[:count]
             digest.update(data)
             remaining -= len(data)
             done += len(data)
