@@ -84,7 +84,10 @@ def test_campaign_job_receives_shared_cancellation_event(tmp_path):
     counts = CampaignRunner(Campaign([job]), worker).run()
 
     assert observed == [True]
-    assert counts["cancelled"] == 1
+    # The worker returned normally: a cancel event set during the job must
+    # not rewrite the success as a cancellation.
+    assert counts["passed"] == 1
+    assert counts["cancelled"] == 0
 
 
 def test_keyboard_interrupt_cancels_running_jobs(tmp_path):
@@ -103,6 +106,7 @@ def test_keyboard_interrupt_cancels_running_jobs(tmp_path):
         job.cancel_event.wait(5)
         if job.cancel_event.is_set():
             second_observed_cancel.set()
+        raise RuntimeError("cancelled")
 
     runner = CampaignRunner(Campaign(jobs, max_workers=2), worker)
 
@@ -110,3 +114,75 @@ def test_keyboard_interrupt_cancels_running_jobs(tmp_path):
         runner.run()
 
     assert second_observed_cancel.wait(5)
+    assert runner.cancellation_requested
+    assert jobs[1].manifest.state == "cancelled"
+    assert load_manifest(jobs[1].manifest_path).state == "cancelled"
+
+
+def test_cancel_during_worker_records_cancelled_not_failed(tmp_path):
+    """A writer reports cancellation by raising; the durable state must say
+    cancelled, not failed."""
+    jobs = [_job(tmp_path, "one")]
+    started = threading.Event()
+
+    def worker(job):
+        started.set()
+        job.cancel_event.wait(5)
+        raise RuntimeError("write cancelled")
+
+    runner = CampaignRunner(Campaign(jobs, max_workers=1), worker)
+    stopper = threading.Thread(
+        target=lambda: (started.wait(5), runner.cancel())
+    )
+    stopper.start()
+
+    counts = runner.run()
+
+    stopper.join()
+    assert counts == {"passed": 0, "failed": 0, "cancelled": 1}
+    assert jobs[0].manifest.state == "cancelled"
+    assert jobs[0].manifest.error == "write cancelled"
+    assert load_manifest(jobs[0].manifest_path).state == "cancelled"
+
+
+def test_queued_jobs_never_start_after_cancel(tmp_path):
+    jobs = [_job(tmp_path, str(i)) for i in range(3)]
+    started: list[str] = []
+    first_started = threading.Event()
+
+    def worker(job):
+        started.append(job.manifest.target_fingerprint)
+        if len(started) == 1:
+            first_started.set()
+            job.cancel_event.wait(5)
+
+    runner = CampaignRunner(Campaign(jobs, max_workers=1), worker)
+    stopper = threading.Thread(
+        target=lambda: (first_started.wait(5), runner.cancel())
+    )
+    stopper.start()
+
+    counts = runner.run()
+
+    stopper.join()
+    assert started == ["serial:0"], "queued jobs must not start after a cancel"
+    assert counts["cancelled"] == 2
+    assert jobs[1].manifest.state == "cancelled"
+    assert jobs[2].manifest.state == "cancelled"
+
+
+def test_cancel_before_run_starts_nothing_and_is_repeatable(tmp_path):
+    jobs = [_job(tmp_path, str(i)) for i in range(2)]
+    started: list = []
+    runner = CampaignRunner(
+        Campaign(jobs, max_workers=1), lambda job: started.append(job)
+    )
+
+    runner.cancel()
+    runner.cancel()  # repeated cancellation is safe
+
+    counts = runner.run()
+
+    assert started == []
+    assert counts["cancelled"] == 2
+    assert all(job.manifest.state == "cancelled" for job in jobs)

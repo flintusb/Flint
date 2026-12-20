@@ -93,12 +93,17 @@ class CampaignRunner:
         try:
             self.worker(job)
         except Exception as exc:
-            job.manifest.state = "failed"
-            job.manifest.error = str(exc)
-        else:
+            # A cancel is not a failure: writers report cancellation by
+            # raising, so the durable state must say "cancelled", matching
+            # what the user asked for.
             job.manifest.state = (
-                "cancelled" if self._cancel.is_set() else "passed"
+                "cancelled" if self._cancel.is_set() else "failed"
             )
+            job.manifest.error = str(exc) or type(exc).__name__
+        else:
+            # The worker returned normally, so the job really completed. A
+            # late cancel must not rewrite a success as a cancellation.
+            job.manifest.state = "passed"
         self._publish(job)
 
     def run(self) -> dict[str, int]:
@@ -108,6 +113,12 @@ class CampaignRunner:
         interrupt used to unwind the ``with`` block first, so the process
         blocked until every running write finished and could not cancel
         anything. Cancelling here asks the running workers to stop.
+
+        Cancellation is cooperative: ``shutdown`` still waits for the
+        workers, which stop at their next checkpoint. A worker stuck in an
+        uninterruptible Win32 call (e.g. a wedged diskpart child, bounded by
+        its own timeout) can delay the return, but the process never
+        abandons a live worker thread.
         """
         pool = ThreadPoolExecutor(max_workers=self.campaign.max_workers)
         futures: list[Future[None]] = [
