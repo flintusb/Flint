@@ -591,35 +591,6 @@ def _set_extents(monkeypatch, extents):
     return calls
 
 
-def test_physical_drive_for_path_maps_local_letters(monkeypatch):
-    from core import drives
-
-    seen = _set_extents(monkeypatch, [r"\\.\PHYSICALDRIVE3"])
-
-    assert (
-        drives.physical_drive_for_path(r"D:\images\ubuntu.iso")
-        == r"\\.\PHYSICALDRIVE3"
-    )
-    assert seen == ["D"]
-
-
-def test_physical_drive_for_path_ignores_unmappable_paths(monkeypatch):
-    from core import drives
-
-    _set_extents(monkeypatch, None)
-
-    assert drives.physical_drive_for_path(r"\\server\share\a.iso") is None
-    assert drives.physical_drive_for_path(r"D:\a.iso") is None
-
-
-def test_physical_drive_for_path_rejects_multi_extent(monkeypatch):
-    from core import drives
-
-    _set_extents(monkeypatch, [r"\\.\PHYSICALDRIVE1", r"\\.\PHYSICALDRIVE2"])
-
-    assert drives.physical_drive_for_path(r"D:\a.iso") is None
-
-
 def test_disk_relation_same_disk(monkeypatch):
     from core import drives
 
@@ -739,18 +710,3 @@ def test_disk_relation_non_physical_target_is_not_applicable(monkeypatch):
         is drives.DiskRelation.DIFFERENT_DISK
     )
     assert calls == []
-
-
-def test_image_on_target_disk_is_strict(monkeypatch):
-    from core import drives
-
-    _set_extents(monkeypatch, [_TARGET])
-
-    assert drives.image_on_target_disk(r"D:\x.iso", _TARGET)
-    # Case-insensitive device paths.
-    assert drives.image_on_target_disk(r"D:\x.iso", r"\\.\physicaldrive2")
-    assert not drives.image_on_target_disk(r"D:\x.iso", r"\\.\PHYSICALDRIVE3")
-    # Unknown is not proof of "yes" for this strict helper.
-    _set_extents(monkeypatch, None)
-    assert not drives.image_on_target_disk(r"D:\x.iso", _TARGET)
-    assert not drives.image_on_target_disk(r"D:\x.iso", "")

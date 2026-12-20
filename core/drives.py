@@ -611,31 +611,3 @@ def disk_relation(image_path: str, target_path: str) -> DiskRelation:
     if any(extent.casefold() == target_key for extent in extents):
         return DiskRelation.SAME_DISK
     return DiskRelation.DIFFERENT_DISK
-
-
-def physical_drive_for_path(path: str) -> str | None:
-    """Physical drive holding the volume that contains *path*, or None.
-
-    Kept for callers that only need a single disk.  A volume spanning
-    several disks yields None here; use :func:`disk_relation` when an
-    overlap must be detected (destructive operations).
-    """
-    letter, verdict = _source_drive_letter(path)
-    if letter is None or verdict is not None:
-        return None
-    try:
-        extents = DriveDetector._disk_extents_for_letter(letter)
-    except Exception:
-        return None
-    if extents is None or len(extents) != 1:
-        return None
-    return extents[0]
-
-
-def image_on_target_disk(image_path: str, target_path: str) -> bool:
-    """True only when the image is *proven* to be on the target disk.
-
-    Compatibility helper; safety decisions should use
-    :func:`disk_relation` because an unproven result is not a safe one.
-    """
-    return disk_relation(image_path, target_path) is DiskRelation.SAME_DISK
