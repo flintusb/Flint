@@ -7,6 +7,8 @@ advanced.  These tests model that cursor: every accepted byte moves it.
 
 import ctypes
 
+import pytest
+
 from core import deviceio
 
 
@@ -18,17 +20,24 @@ class _FakeKernel:
         self.cursor = 0
         self.capacity = capacity  # most bytes accepted per call
         self.calls: list[int] = []  # requested size per call
+        self.buffer_alignments: list[int] = []  # buffer address mod 4096
         self.error = 0
         self.transient_left = transient_failures
 
     def WriteFile(self, handle, buf, size, written_ptr, overlapped):
         self.calls.append(size)
+        address = (
+            buf.value
+            if isinstance(buf, ctypes.c_void_p)
+            else ctypes.addressof(buf)
+        )
+        self.buffer_alignments.append(address % 4096)
         if self.transient_left > 0:
             self.transient_left -= 1
             self.error = 1117  # ERROR_IO_DEVICE (transient)
             return 0
         self.error = 0
-        data = ctypes.string_at(buf, size)
+        data = ctypes.string_at(address, size)
         accepted = min(size, self.capacity)
         if len(self.target) < self.cursor + accepted:
             self.target.extend(b"\x00" * (self.cursor + accepted - len(self.target)))
@@ -140,3 +149,52 @@ def test_sector_aligned_rounds_up_to_whole_sectors():
     assert deviceio.sector_aligned(4097) == 8192
     assert deviceio.sector_aligned(100_000) == 102_400
     assert deviceio.sector_aligned(4097, sector=512) == 4608
+
+
+# --- buffer alignment for FILE_FLAG_NO_BUFFERING ---------------------------
+
+
+def test_aligned_buffer_is_sector_aligned_and_preserves_data():
+    for payload in (
+        b"",
+        b"x",
+        b"y" * 511,
+        b"z" * 4096,
+        bytes(range(256)) * 33,
+    ):
+        owner, pointer = deviceio._aligned_buffer(payload)
+        assert pointer.value % 4096 == 0
+        assert ctypes.string_at(pointer, len(payload)) == payload
+        assert owner is not None  # owner keeps the memory alive
+
+
+def test_aligned_allocation_supports_custom_alignment():
+    _owner, pointer = deviceio._aligned_allocation(1000, alignment=512)
+    assert pointer.value % 512 == 0
+    with pytest.raises(ValueError):
+        deviceio._aligned_allocation(-1)
+
+
+def test_write_bytes_retry_uses_aligned_buffers(monkeypatch):
+    """Every WriteFile buffer address must be a multiple of the sector size,
+    whatever the chunk size (ctypes buffers are not guaranteed aligned)."""
+    fake = _FakeKernel()
+    monkeypatch.setattr(deviceio, "kernel32", lambda: fake)
+
+    for size in (1, 511, 4096, 4097, 1024 * 1024):
+        fake.buffer_alignments.clear()
+        deviceio.write_bytes_retry(ctypes.c_void_p(1), b"q" * size)
+        assert fake.buffer_alignments
+        assert set(fake.buffer_alignments) == {0}
+
+
+def test_write_bytes_retry_keeps_buffers_aligned_across_retries(monkeypatch):
+    fake = _FakeKernel(capacity=4, transient_failures=1)
+    monkeypatch.setattr(deviceio, "kernel32", lambda: fake)
+    monkeypatch.setattr(deviceio.time, "sleep", lambda _s: None)
+
+    deviceio.write_bytes_retry(ctypes.c_void_p(1), b"0123456789")
+
+    assert len(fake.buffer_alignments) > 1, "expected a transient retry"
+    assert set(fake.buffer_alignments) == {0}
+    assert bytes(fake.target) == b"0123456789"

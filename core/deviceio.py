@@ -360,6 +360,36 @@ def read_bytes_retry(
     return None
 
 
+def _aligned_allocation(
+    size: int, alignment: int = SECTOR_SIZE
+) -> tuple[Any, Any]:
+    """Allocate *size* bytes and return ``(owner, pointer)`` aligned.
+
+    ``ctypes`` buffers are only aligned for the C types they model (8/16
+    bytes in practice), which does **not** satisfy ``FILE_FLAG_NO_BUFFERING``:
+    Windows requires the buffer address to be a multiple of the volume
+    sector size. ``alignment`` defaults to 4096, which covers both 512-byte
+    and 4 KiB logical sectors. ``owner`` must stay alive while ``pointer``
+    is in use; the allocation is released by normal Python lifetime.
+    """
+    if size < 0:
+        raise ValueError("size must not be negative")
+    raw = ctypes.create_string_buffer(size + alignment)
+    address = ctypes.addressof(raw)
+    aligned = address + (-address) % alignment
+    return raw, ctypes.c_void_p(aligned)
+
+
+def _aligned_buffer(
+    data: bytes, alignment: int = SECTOR_SIZE
+) -> tuple[Any, Any]:
+    """Copy *data* into sector-aligned memory; return ``(owner, pointer)``."""
+    owner, pointer = _aligned_allocation(len(data), alignment)
+    if data:
+        ctypes.memmove(pointer, data, len(data))
+    return owner, pointer
+
+
 def write_bytes_retry(
     handle: Any,
     data: bytes,
@@ -373,6 +403,12 @@ def write_bytes_retry(
     land, so every retry resumes at the first unwritten byte.  Resending the
     whole buffer instead would duplicate the prefix that is already on the
     drive and still never write the tail at the right offset.
+
+    The bytes are staged in sector-aligned memory before every attempt: for a
+    ``FILE_FLAG_NO_BUFFERING`` handle Windows requires the buffer address to
+    be sector-aligned, and a plain ``create_string_buffer`` does not guarantee
+    that.  Length and offset alignment remain the caller's responsibility
+    (the writer pads its final chunk to a whole sector).
     """
     k32 = kernel32()
     last_err = 0
@@ -382,7 +418,8 @@ def write_bytes_retry(
         if is_cancelled is not None and is_cancelled():
             raise _Cancelled()
         remaining = data[offset:]
-        buffer = ctypes.create_string_buffer(remaining)
+        # ``_owner`` keeps the allocation alive across the synchronous call.
+        _owner, buffer = _aligned_buffer(remaining)
         written = ctypes.c_ulong()
         ok = k32.WriteFile(
             handle,
