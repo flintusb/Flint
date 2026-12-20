@@ -50,6 +50,32 @@ jobs:
         run: |
           python -m pytest -q
 
+  test-python314:
+    # Non-blocking: 3.14 is supported, but its leg intermittently fails two
+    # pre-existing tests (PyQt6/3.14 lifetime flake, not reproduced locally).
+    # It is kept as signal and must never gate a release.
+    name: Test (Python 3.14, non-blocking)
+    continue-on-error: true
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: 'pip'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
+      - name: Build native writer extension
+        run: |
+          # Python 3.14 no longer ships setuptools in a fresh environment.
+          python -m pip install setuptools wheel
+          python setup.py build_ext --inplace
+      - name: Run tests
+        run: python -m pytest -q
+
   # Proves PyInstaller still works on a normal push (the release workflow is
   # the only other place the exe gets built).
   build-exe:
