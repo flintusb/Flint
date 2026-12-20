@@ -3919,6 +3919,8 @@ class MainWindow(QMainWindow):
             self._backup_worker.cancel()
         if self._clone_worker is not None:
             self._clone_worker.cancel()
+        if self._update_downloader is not None:
+            self._update_downloader.cancel()
         self._cancel_btn.setEnabled(False)
         if self._writing:
             # Acknowledge the request: the worker stops at its next
@@ -5266,6 +5268,7 @@ class MainWindow(QMainWindow):
             lambda ok, res, w=worker: self._on_update_download_done(ok, res, w)
         )
         worker.start()
+        self._cancel_btn.setEnabled(True)
         self._progress.reset()
         self._progress.set_phase("Downloading update\u2026")
 
@@ -5281,8 +5284,13 @@ class MainWindow(QMainWindow):
         if worker is not None:
             self._retire(worker)
         self._update_downloader = None
+        self._cancel_btn.setEnabled(False)
         self._set_taskbar_progress(None)
         if not ok:
+            if result == "cancelled":
+                # A user-requested cancel is not a download failure.
+                self._progress.set_warning("Update download cancelled")
+                return
             self._progress.set_error(
                 self._friendly_error(result or "Update download failed")
             )

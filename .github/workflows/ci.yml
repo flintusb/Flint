@@ -8,13 +8,19 @@ on:
 
 jobs:
   test-windows:
+    name: Test & lint (Python ${{ matrix.python-version }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported (mypy targets 3.10), the CI baseline, newest.
+        python-version: ['3.10', '3.11', '3.14']
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python-version }}
           cache: 'pip'
       - name: Install runtime deps
         run: |
@@ -27,9 +33,11 @@ jobs:
         run: |
           python setup.py build_ext --inplace
       - name: Lint (config in pyproject.toml)
+        if: matrix.python-version == '3.11'
         run: |
           ruff check .
       - name: Type check
+        if: matrix.python-version == '3.11'
         run: |
           mypy core ui main.py --ignore-missing-imports
       - name: Run tests

@@ -102,3 +102,53 @@ def test_maybe_auto_check_hands_the_worker_to_its_handler(
     assert worker in window._retired_workers, (
         "the connection must pass the worker through, not just the payload"
     )
+
+
+class _FakeDownloadWorker(QObject):
+    progress = pyqtSignal(int, int)
+    finished_download = pyqtSignal(bool, str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+    def isRunning(self) -> bool:
+        return False
+
+    def deleteLater(self) -> None:
+        pass
+
+
+def test_cancel_requests_an_update_download_stop(qapp, _make_window):
+    window = _make_window()
+    worker = _FakeDownloadWorker()
+    window._update_downloader = worker
+    window._cancel_btn.setEnabled(True)
+
+    assert window._on_cancel_clicked() is True
+
+    assert worker.cancelled is True
+    assert not window._cancel_btn.isEnabled()
+
+
+def test_a_cancelled_update_download_is_not_reported_as_a_failure(
+    qapp, _make_window, monkeypatch
+):
+    window = _make_window()
+    shown: list[dict] = []
+    monkeypatch.setattr(
+        window, "_completion", lambda *a, **k: shown.append(k) or None
+    )
+    worker = _FakeDownloadWorker()
+    window._update_downloader = worker
+    window._cancel_btn.setEnabled(True)
+
+    window._on_update_download_done(False, "cancelled", worker)
+
+    assert window._update_downloader is None
+    assert window._progress.message == "Update download cancelled"
+    assert not window._cancel_btn.isEnabled()
+    assert shown == [], "a cancelled download must not show an error dialog"

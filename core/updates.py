@@ -232,10 +232,9 @@ class UpdateDownloadWorker(QThread):
             is_cancelled=lambda: self._cancelled,
             expected_size=self._expected_size,
         )
-        if self._cancelled and not ok:
-            # Shutdown asked for this: do not pop an error dialog over a
-            # window that is already closing.
-            return
+        # Always report, including a cancellation: the handler clears the
+        # busy state and offers a cancel button for this worker.  The
+        # partial file is already removed by download_and_verify.
         self.finished_download.emit(ok, result)
 
 
