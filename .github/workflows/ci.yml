@@ -31,6 +31,8 @@ jobs:
           pip install -r requirements-dev.txt
       - name: Build native writer extension
         run: |
+          # Python 3.14 no longer ships setuptools in a fresh environment.
+          python -m pip install setuptools wheel
           python setup.py build_ext --inplace
       - name: Lint (config in pyproject.toml)
         if: matrix.python-version == '3.11'
