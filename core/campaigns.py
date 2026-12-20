@@ -102,13 +102,25 @@ class CampaignRunner:
         self._publish(job)
 
     def run(self) -> dict[str, int]:
-        """Run all jobs and return counts by terminal state."""
-        with ThreadPoolExecutor(max_workers=self.campaign.max_workers) as pool:
-            futures: list[Future[None]] = [
-                pool.submit(self._run_one, job) for job in self.campaign.jobs
-            ]
+        """Run all jobs and return counts by terminal state.
+
+        Ctrl+C is handled *before* the executor's shutdown wait: the
+        interrupt used to unwind the ``with`` block first, so the process
+        blocked until every running write finished and could not cancel
+        anything. Cancelling here asks the running workers to stop.
+        """
+        pool = ThreadPoolExecutor(max_workers=self.campaign.max_workers)
+        futures: list[Future[None]] = [
+            pool.submit(self._run_one, job) for job in self.campaign.jobs
+        ]
+        try:
             for future in as_completed(futures):
                 future.result()
+        except BaseException:
+            self.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=True)
         counts = {state: 0 for state in TERMINAL_STATES}
         for job in self.campaign.jobs:
             if job.manifest.state in counts:

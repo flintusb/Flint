@@ -800,6 +800,8 @@ class IsoDropZone(QFrame):
         self.iso_analysis.emit("", False, False, False)
         self._drop_error.setVisible(False)
         self._drop_timer.stop()
+        self._iso_check.setText("")
+        self._iso_check.setVisible(False)
         self._loaded.setVisible(False)
         self._empty.setVisible(True)
         self.setProperty("loaded", False)
@@ -823,6 +825,8 @@ class IsoDropZone(QFrame):
             return
         self._drop_error.setVisible(False)
         self._drop_timer.stop()
+        self._iso_check.setText("")
+        self._iso_check.setVisible(False)
         old = self._worker
         if old is not None and old.isRunning():
             old.requestInterruption()
@@ -1175,6 +1179,8 @@ class ShaInput(QLineEdit):
             return
         urls = [u for u in mime.urls() if u.isLocalFile()]
         if urls:
+            from core.checksum import parse_sidecar
+
             for url in urls:
                 try:
                     with open(
@@ -1183,16 +1189,12 @@ class ShaInput(QLineEdit):
                         encoding="utf-8",
                         errors="ignore",
                     ) as f:
-                        text = f.read(256).strip().lower()
+                        text = f.read(4096)
                 except OSError:
                     continue
-                if (
-                    len(text) == 64
-                    and all(
-                        c in "0123456789abcdef" for c in text
-                    )
-                ):
-                    self.setText(text)
+                digest = parse_sidecar(text)
+                if digest is not None:
+                    self.setText(digest)
                     event.acceptProposedAction()
                     return
             event.acceptProposedAction()

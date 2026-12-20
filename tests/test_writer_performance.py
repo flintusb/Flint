@@ -1520,3 +1520,21 @@ def test_writer_run_refuses_source_on_target_before_any_work(
         (False, "the source image is stored on the target drive")
     ]
 
+
+def test_writer_resume_without_a_manifest_fails_cleanly(tmp_path, monkeypatch):
+    """--resume with nothing saved must say so, not silently rewrite."""
+    w, _ = _monkeypatched_writer(monkeypatch, tmp_path, resume=True)
+    writes: list[int] = []
+    monkeypatch.setattr(
+        w, "_write_chunk", lambda handle, data: writes.append(len(data))
+    )
+    results: list[tuple[bool, str]] = []
+    w.done.connect(lambda ok, msg: results.append((ok, msg)))
+
+    assert not os.path.exists(w.manifest_path)
+    w._run_inner()
+
+    assert results and results[0][0] is False
+    assert "cannot resume" in results[0][1]
+    assert writes == []
+

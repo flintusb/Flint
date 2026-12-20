@@ -268,6 +268,40 @@ class _FakeProbe:
         pass
 
 
+def test_retire_keeps_a_running_oldest_thread_alive(qapp, tmp_path):
+    """The retirement bound must never drop the last reference to a
+    running QThread (that aborts the process)."""
+    w = _make_window(qapp, tmp_path)
+    w._zombies = []  # isolate the process-wide zombie list
+
+    class _FakeThread:
+        def __init__(self, running: bool) -> None:
+            self._running = running
+            self.deleted = False
+
+        def isRunning(self) -> bool:
+            return self._running
+
+        def deleteLater(self) -> None:
+            self.deleted = True
+
+    running = _FakeThread(True)
+    w._retired_workers.extend(
+        [running] + [_FakeThread(False) for _ in range(16)]  # type: ignore[list-item]
+    )
+    try:
+        w._retire(_FakeThread(False))  # type: ignore[arg-type]
+
+        assert running in w._zombies
+        assert running.deleted is False
+
+        stopped = w._retired_workers[0]
+        w._retire(_FakeThread(False))  # type: ignore[arg-type]
+        assert stopped.deleted is True
+    finally:
+        w._shutdown()
+
+
 def test_fake_capacity_probe_is_confirmed_and_read_only(
     qapp, tmp_path, monkeypatch
 ):

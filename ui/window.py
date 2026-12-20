@@ -2678,14 +2678,22 @@ class MainWindow(QMainWindow):
         event.ignore()
 
     def _load_sha256_file(self, path: str) -> None:
+        """Load a digest from a dropped ``.sha256`` file.
+
+        Uses the same tolerant parser as the pre-flash sidecar check, so a
+        bare digest, ``sha256sum`` output and certutil output all work - a
+        sidecar with a filename column used to be ignored silently.
+        """
         try:
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                text = f.read(256).strip().lower()
-            if len(text) == 64 and all(c in "0123456789abcdef" for c in text):
-                self._on_nav_clicked(1)
-                self._verify_sha_input.setText(text)
+                text = f.read(4096)
         except OSError:
-            pass
+            return
+        digest = checksum_mod.parse_sidecar(text)
+        if digest is None:
+            return
+        self._on_nav_clicked(1)
+        self._verify_sha_input.setText(digest)
 
     def _close_block_reason(self) -> str:
         """The sentence closeEvent/tray-Quit shows instead of closing.
@@ -3537,6 +3545,11 @@ class MainWindow(QMainWindow):
     ) -> None:
         if path and path != self._iso_zone.path:
             return
+        if not path:
+            # The image was cleared: no per-image indicator may outlive it.
+            self._sidecar_status = "missing"
+            self._sidecar_detail = ""
+            self._update_sidecar_label()
         self._iso_linux = is_linux
         self._iso_windows = is_windows
         self._iso_hybrid = is_hybrid
@@ -4586,8 +4599,13 @@ class MainWindow(QMainWindow):
         # the QThread while its run() executes and aborts the process.
         if len(self._retired_workers) > 16:
             oldest = self._retired_workers.pop(0)
-            if oldest is not None and not oldest.isRunning():
-                oldest.deleteLater()
+            if oldest is not None:
+                if oldest.isRunning():
+                    # Never drop the last reference to a running QThread:
+                    # keep it alive like the shutdown zombies.
+                    self._zombies.append(oldest)
+                else:
+                    oldest.deleteLater()
 
     # C05: `_start_verify` is no longer called from `_on_write_finished`
     # (every armed flash verifies inside the writer), but the legacy
@@ -4799,7 +4817,7 @@ class MainWindow(QMainWindow):
                 "\u2014 wipe \u2014",
                 target["model"] or target["name"],
                 time.perf_counter() - self._write_started,
-                verified=False,
+                verified=bool(self._wipe_verify and self._wipe_verify[0]),
                 success=ok,
                 drive_serial=target.get("serial"),
                 wipe_verified=self._format_wipe_verify(),

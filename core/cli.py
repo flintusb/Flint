@@ -60,6 +60,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1779,7 +1780,7 @@ def _cmd_list(opts: dict[str, object]) -> int:
                 or drive.get("model")
                 or "unknown device"
             )[:20]
-            serial = _serial_of(drive)[:20]
+            serial = _serial_of(drive)
             size = f"{drive.get('size_gb', 0)}GB"
             letters = _display_letters(drive)
             path = str(drive.get("physical_path") or "")
@@ -1793,7 +1794,8 @@ def _cmd_list(opts: dict[str, object]) -> int:
             for column in range(len(headers))
         ]
         widths[1] = min(widths[1], 20)
-        widths[2] = min(widths[2], 20)
+        # The serial is deliberately never truncated: it is the value
+        # --confirm validates, so a shortened one would be rejected.
 
         title = f"Drives ({len(drives)})"
         inner_width = (
@@ -2871,6 +2873,15 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
         if not job_id:
             return _result(
                 "fail", "--job is required for --cancel/--retry/--run", EXIT_USAGE
+            )
+        if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            # The id becomes a file name: anything else (path separators,
+            # dots) could read or rewrite a manifest outside jobs/.
+            return _result(
+                "fail",
+                "invalid --job id (expected the 32-character hex id shown "
+                "by 'flint deploy --status')",
+                EXIT_USAGE,
             )
         path = jobs_dir / f"{job_id}.json"
         try:

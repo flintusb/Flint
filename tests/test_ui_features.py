@@ -638,3 +638,25 @@ def test_clear_guard_blocks_clear_and_clear_resolves_paths(qapp, tmp_path):
     assert zone.was_compressed is False
     assert zone.digest is None
     assert not os.path.exists(extracted)
+
+
+def test_clear_iso_hides_the_hash_badge(qapp, tmp_path):
+    """A stale ✓/✗ from the previous image must not survive a clear."""
+    from ui.widgets import IsoDropZone
+
+    image = tmp_path / "plain.iso"
+    image.write_bytes(b"x" * 64)
+    zone = IsoDropZone()
+    try:
+        zone.load_iso(str(image))
+        assert zone._worker is not None
+        assert zone._worker.wait(10000)
+        qapp.processEvents()
+        zone._iso_check.setVisible(True)
+
+        zone.clear_iso()
+
+        assert zone._iso_check.isHidden()
+        assert zone._iso_check.text() == ""
+    finally:
+        zone.clear_iso()

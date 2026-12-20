@@ -639,6 +639,11 @@ class UsbWriter(QThread):
                             origin_sha256=self.origin_sha256,
                         )
                     else:
+                        if self.resume:
+                            raise ValueError(
+                                "cannot resume: no saved job manifest was "
+                                f"found at {self.manifest_path}"
+                            )
                         manifest = jobs.JobManifest(
                             source_path=self.iso_path,
                             source_size=total,

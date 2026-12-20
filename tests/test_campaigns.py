@@ -85,3 +85,28 @@ def test_campaign_job_receives_shared_cancellation_event(tmp_path):
 
     assert observed == [True]
     assert counts["cancelled"] == 1
+
+
+def test_keyboard_interrupt_cancels_running_jobs(tmp_path):
+    """Ctrl+C must cancel the campaign *before* the executor's wait.
+
+    Previously the interrupt unwound the ``with ThreadPoolExecutor`` block,
+    whose exit waited for every running write, so the process could not stop
+    for minutes.
+    """
+    jobs = [_job(tmp_path, str(i)) for i in range(2)]
+    second_observed_cancel = threading.Event()
+
+    def worker(job):
+        if job.manifest.target_fingerprint == "serial:0":
+            raise KeyboardInterrupt
+        job.cancel_event.wait(5)
+        if job.cancel_event.is_set():
+            second_observed_cancel.set()
+
+    runner = CampaignRunner(Campaign(jobs, max_workers=2), worker)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run()
+
+    assert second_observed_cancel.wait(5)

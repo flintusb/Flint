@@ -110,3 +110,42 @@ def test_sidecar_pending_only_before_hash_finishes(qapp, tmp_path):
         assert w._sidecar_status == "ok"
     finally:
         w._shutdown()
+
+
+def test_sha256_file_with_filename_column_loads_digest(qapp, tmp_path):
+    """A standard `sha256sum` sidecar (digest + filename) is accepted.
+
+    Both drop handlers used to require exactly 64 characters, so the most
+    common sidecar format was ignored silently.
+    """
+    w = _make_window(qapp, tmp_path)
+    try:
+        digest = "ab" * 32
+        sidecar = tmp_path / "image.iso.sha256"
+        sidecar.write_text(f"{digest}  image.iso\n", encoding="utf-8")
+
+        w._load_sha256_file(str(sidecar))
+
+        assert w._verify_sha_input.text() == digest
+    finally:
+        w._shutdown()
+
+
+def test_clearing_the_image_hides_the_sidecar_warning(qapp, tmp_path):
+    """Per-image indicators must not outlive the image they describe."""
+    w = _make_window(qapp, tmp_path)
+    try:
+        image = _write_image(tmp_path, b"x" * 1024)
+        with open(image + ".sha256", "w", encoding="utf-8") as sidecar:
+            sidecar.write("00" * 32 + "  test.iso\n")
+        _load_and_wait(w, image, qapp)
+        assert w._sidecar_status == "mismatch"
+        assert not w._sidecar_label.isHidden()
+
+        w._iso_zone.clear_iso()
+        qapp.processEvents()
+
+        assert w._sidecar_status == "missing"
+        assert w._sidecar_label.isHidden()
+    finally:
+        w._shutdown()

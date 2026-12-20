@@ -283,6 +283,7 @@ def test_wipe_history_records_wipe_operation(qapp, tmp_path, monkeypatch):
         iso_name, drive_model, duration_seconds, verified, success, **kwargs
     ):
         captured.update(kwargs)
+        captured["verified"] = verified
         captured["iso"] = iso_name
         return {"iso": iso_name, "operation": kwargs.get("operation", "flash")}
 
@@ -295,8 +296,12 @@ def test_wipe_history_records_wipe_operation(qapp, tmp_path, monkeypatch):
         }
         w._active_write_drive = w._current_drive
         w._write_duration = 1.0
+        w._wipe_verify = (True, "zeros confirmed")
         w._on_wipe_finished(True, "")
         assert captured["operation"] == "wipe"
+        assert captured["verified"] is True, (
+            "a verified wipe must not be recorded as unverified"
+        )
         assert captured["drive_path"] == r"\\.\PHYSICALDRIVE9"
         assert captured["iso"] == "\u2014 wipe \u2014"
     finally:

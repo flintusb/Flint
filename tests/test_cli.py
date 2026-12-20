@@ -320,6 +320,28 @@ def test_list_prints_drives_with_serials(monkeypatch, capsys):
     assert "RESULT ok: 1 drive(s) listed" in captured.out
 
 
+def test_list_prints_a_long_serial_in_full(monkeypatch, capsys):
+    """The serial shown by `list` is exactly what --confirm validates."""
+    long_serial = "4C5300012705091123456789"
+    drive = {
+        "physical_path": r"\\.\PHYSICALDRIVE3",
+        "serial": long_serial,
+        "model": "USB Stick",
+        "size_gb": 16,
+        "letter": "E",
+        "letters": ["E"],
+        "bus_type": "USB",
+        "name": "USB Stick",
+    }
+    monkeypatch.setattr(cli, "_detect_drives", lambda _detector=None: [drive])
+
+    assert cli.main(["list"]) == cli.EXIT_OK
+
+    captured = capsys.readouterr()
+    assert long_serial in captured.err
+    assert cli._require_confirm(drive, long_serial) is None
+
+
 def test_list_no_drives(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_detect_drives", list)
     assert cli.main(["--cli", "list"]) == cli.EXIT_OK
@@ -1013,6 +1035,15 @@ def test_deploy_status_cancel_and_retry(tmp_path, monkeypatch, capsys):
     assert "cancelled" in capsys.readouterr().out
     assert cli.main(["deploy", "--retry", "--job", manifest.job_id]) == cli.EXIT_OK
     assert "queued" in capsys.readouterr().out
+
+
+def test_deploy_rejects_a_job_id_that_is_a_path(capsys):
+    """The job id names a file: anything but the hex id must be refused."""
+    assert (
+        cli.main(["deploy", "--cancel", "--job", r"..\..\settings"])
+        == cli.EXIT_USAGE
+    )
+    assert "invalid --job id" in capsys.readouterr().out
 
 
 def test_deploy_status_prunes_stale_manifests(tmp_path, monkeypatch, capsys):
@@ -2826,9 +2857,15 @@ def test_deploy_run_elevates_while_status_does_not(
     assert cli.main(["deploy", "--status"]) == cli.EXIT_OK
     assert recorded == []
 
-    assert cli.main(["deploy", "--run", "--job", "nope"]) == cli.EXIT_USAGE
+    # A well-formed id that does not exist still reaches the job lookup.
+    assert cli.main(["deploy", "--run", "--job", "0" * 32]) == cli.EXIT_USAGE
     assert recorded == ["elevated"]
     assert "deployment job not found" in capsys.readouterr().out
+
+
+def test_deploy_run_rejects_a_malformed_job_id(capsys):
+    assert cli.main(["deploy", "--run", "--job", "nope"]) == cli.EXIT_USAGE
+    assert "invalid --job id" in capsys.readouterr().out
 
 
 def test_deploy_help_documents_elevation_split(capsys):
