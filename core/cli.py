@@ -62,6 +62,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -724,6 +725,182 @@ _ELEVATION_PATH_ARGS = {
     _ELEVATION_STDOUT_ARG: "stdout",
     _ELEVATION_STDERR_ARG: "stderr",
 }
+#: SEC-001: each relay path is created by the parent and its file identity
+#: (st_dev, st_ino) travels with the path. The elevated child verifies the
+#: opened handle's identity and refuses reparse points, so a same-user process
+#: cannot swap the redirect files for a junction or another file between the
+#: parent's mkdtemp and the child's open.
+_ELEVATION_STATUS_IDENTITY_ARG = "--elevation-status-identity"
+_ELEVATION_STDOUT_IDENTITY_ARG = "--elevation-stdout-identity"
+_ELEVATION_STDERR_IDENTITY_ARG = "--elevation-stderr-identity"
+_ELEVATION_IDENTITY_ARGS = {
+    _ELEVATION_STATUS_IDENTITY_ARG: "status",
+    _ELEVATION_STDOUT_IDENTITY_ARG: "stdout",
+    _ELEVATION_STDERR_IDENTITY_ARG: "stderr",
+}
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(
+    stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+)
+_FileIdentity = tuple[int, int]
+
+
+def _file_identity(st: os.stat_result) -> _FileIdentity:
+    """Return a stable file identity for a stat result."""
+    return int(st.st_dev), int(st.st_ino)
+
+
+def _format_file_identity(identity: _FileIdentity) -> str:
+    return f"{identity[0]}:{identity[1]}"
+
+
+def _parse_file_identity(value: str) -> _FileIdentity | None:
+    dev, sep, ino = value.partition(":")
+    if not sep:
+        return None
+    try:
+        return int(dev), int(ino)
+    except ValueError:
+        return None
+
+
+def _is_link_or_reparse(st: os.stat_result) -> bool:
+    """True for symlinks, junctions or any other Windows reparse point."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_reparse_tag", 0):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _create_elevation_file(path: str) -> _FileIdentity:
+    """Create an empty relay file exclusively and return its identity."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return _file_identity(st)
+
+
+def _open_verified_elevation_file(
+    path: str,
+    identity: _FileIdentity | None,
+    *,
+    append: bool = False,
+    truncate: bool = False,
+) -> int | None:
+    """Open a relay file only when it is the exact file the parent created.
+
+    The check happens on the opened handle (``fstat``), not on the path, so
+    a reparse point or file swap racing the open cannot redirect the write.
+    """
+    if identity is None:
+        logger.warning("elevation path %s has no identity token", path)
+        return None
+    try:
+        parent_st = os.lstat(os.path.dirname(path) or ".")
+        link_st = os.lstat(path)
+    except OSError:
+        logger.warning("elevation file %s is missing", path)
+        return None
+    if _is_link_or_reparse(parent_st) or _is_link_or_reparse(link_st):
+        logger.warning("refusing reparse point at elevation path %s", path)
+        return None
+    flags = os.O_WRONLY
+    if append:
+        flags |= os.O_APPEND
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        logger.warning("could not open elevation file %s: %s", path, exc)
+        return None
+    try:
+        st = os.fstat(fd)
+        if _is_link_or_reparse(st) or _file_identity(st) != identity:
+            logger.warning(
+                "elevation file %s does not match the expected identity",
+                path,
+            )
+            os.close(fd)
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            logger.warning("elevation file %s is not a regular file", path)
+            os.close(fd)
+            return None
+        if truncate:
+            os.ftruncate(fd, 0)
+    except OSError as exc:
+        logger.warning("could not verify elevation file %s: %s", path, exc)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    return fd
+
+
+def _read_verified_elevation_text(
+    path: str, identity: _FileIdentity | None
+) -> str | None:
+    """Read a relay file after confirming its identity."""
+    if identity is None:
+        return None
+    try:
+        parent_st = os.lstat(os.path.dirname(path) or ".")
+        link_st = os.lstat(path)
+    except OSError:
+        return None
+    if _is_link_or_reparse(parent_st) or _is_link_or_reparse(link_st):
+        return None
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if _is_link_or_reparse(st) or _file_identity(st) != identity:
+            return None
+        with os.fdopen(
+            fd, "r", encoding="utf-8", errors="replace", closefd=False
+        ) as handle:
+            return handle.read()
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _remove_elevation_dir(
+    path: str, identity: _FileIdentity | None
+) -> None:
+    """Remove our temp dir only if it is still the directory we created."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if _is_link_or_reparse(st):
+        logger.warning("elevation temp directory became a reparse point")
+        return
+    if identity is not None and _file_identity(st) != identity:
+        logger.warning("elevation temp directory changed; leaving it in place")
+        return
+    shutil.rmtree(path, ignore_errors=True)
 #: Resolve Windows PowerShell by full path: a bare ``powershell`` is
 #: searched in the current directory and PATH before System32, so a planted
 #: executable next to flint could run instead of the relay.
@@ -783,36 +960,39 @@ def _attach_text_stream(stream: int) -> None:
 
 
 def _redirect_elevated_output(
-    stdout_path: str | None, stderr_path: str | None
-) -> None:
+    stdout_path: str | None,
+    stderr_path: str | None,
+    stdout_identity: _FileIdentity | None = None,
+    stderr_identity: _FileIdentity | None = None,
+) -> bool:
     """Point this elevated child's stdout/stderr at the parent's files.
 
     ``Start-Process -Verb RunAs`` rejects the ``-RedirectStandard*``
     parameters on Windows PowerShell 5.1 ("Parameter set cannot be
     resolved"), so the parent passes the paths as arguments and the child
-    performs the redirection itself.
+    performs the redirection itself.  Every file must match the identity the
+    parent created; returns False if any target is rejected.
     """
-    targets: list[tuple[str, int]] = []
+    targets: list[tuple[str, int, _FileIdentity | None]] = []
     if stdout_path:
-        targets.append((stdout_path, 1))
+        targets.append((stdout_path, 1, stdout_identity))
     if stderr_path:
-        targets.append((stderr_path, 2))
+        targets.append((stderr_path, 2, stderr_identity))
     if not targets:
-        return
+        return True
     for stream_obj in (sys.stdout, sys.stderr):
         try:
             if stream_obj is not None:
                 stream_obj.flush()
         except (OSError, ValueError):
             pass
-    for path, stream in targets:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        if hasattr(os, "O_BINARY"):
-            flags |= os.O_BINARY
-        try:
-            fd = os.open(path, flags, 0o600)
-        except OSError:
-            logger.warning("could not open elevation output %s", path)
+    ok = True
+    for path, stream, identity in targets:
+        fd = _open_verified_elevation_file(
+            path, identity, truncate=True
+        )
+        if fd is None:
+            ok = False
             continue
         try:
             os.dup2(fd, stream)
@@ -822,34 +1002,50 @@ def _redirect_elevated_output(
             _attach_text_stream(stream)
         except OSError:
             logger.warning("could not redirect elevation stream %d", stream)
+            ok = False
         finally:
             if fd != stream:
                 os.close(fd)
+    return ok
 
 
-def _consume_elevation_args(argv: list[str]) -> dict[str, str]:
-    """Strip the relay's internal flags from *argv* and return their paths.
+def _consume_elevation_args(
+    argv: list[str],
+) -> tuple[dict[str, str], dict[str, _FileIdentity]]:
+    """Strip the relay's internal flags from *argv* and return their values.
 
     The flags are only ever added by :func:`ensure_elevated`.  Removing them
     here keeps them out of command parsing, help output and any child that
     copies ``sys.argv``.
     """
     paths: dict[str, str] = {}
+    identities: dict[str, _FileIdentity] = {}
     cleaned: list[str] = []
     index = 0
     while index < len(argv):
-        key = _ELEVATION_PATH_ARGS.get(argv[index])
+        token = argv[index]
+        key = _ELEVATION_PATH_ARGS.get(token)
         if key is not None and index + 1 < len(argv):
             paths[key] = argv[index + 1]
             index += 2
             continue
-        cleaned.append(argv[index])
+        identity_key = _ELEVATION_IDENTITY_ARGS.get(token)
+        if identity_key is not None and index + 1 < len(argv):
+            parsed = _parse_file_identity(argv[index + 1])
+            if parsed is not None:
+                identities[identity_key] = parsed
+            index += 2
+            continue
+        cleaned.append(token)
         index += 1
     argv[:] = cleaned
-    return paths
+    return paths, identities
 
 
-def _elevation_status_begin(status_path: str | None = None) -> str | None:
+def _elevation_status_begin(
+    status_path: str | None = None,
+    status_identity: _FileIdentity | None = None,
+) -> str | None:
     """Publish this process's PID to the parent relay, when asked to.
 
     The parent passes ``--elevation-status`` to the elevated child.  The
@@ -859,8 +1055,13 @@ def _elevation_status_begin(status_path: str | None = None) -> str | None:
     path = status_path
     if not path:
         return None
+    fd = _open_verified_elevation_file(
+        path, status_identity, truncate=True
+    )
+    if fd is None:
+        return None
     try:
-        with open(path, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(f"started {os.getpid()}\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -870,12 +1071,22 @@ def _elevation_status_begin(status_path: str | None = None) -> str | None:
     return path
 
 
-def _elevation_status_end(path: str | None, rc: int) -> None:
+def _elevation_status_end(
+    path: str | None,
+    rc: int,
+    status_identity: _FileIdentity | None = None,
+) -> None:
     """Record the child's exit code for the waiting parent."""
     if not path:
         return
+    fd = _open_verified_elevation_file(
+        path, status_identity, append=True
+    )
+    if fd is None:
+        logger.warning("could not append elevation status to %s", path)
+        return
     try:
-        with open(path, "a", encoding="utf-8") as handle:
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
             handle.write(f"exited {rc}\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -883,28 +1094,29 @@ def _elevation_status_end(path: str | None, rc: int) -> None:
         logger.warning("could not append elevation status to %s", path)
 
 
-def _read_elevation_status(path: str) -> tuple[bool, int | None, int | None]:
+def _read_elevation_status(
+    path: str, identity: _FileIdentity | None = None
+) -> tuple[bool, int | None, int | None]:
     """Return ``(started, child_pid, child_rc)`` from the status file."""
     started = False
     child_pid: int | None = None
     child_rc: int | None = None
-    try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                key, _, value = line.strip().partition(" ")
-                if key == "started":
-                    try:
-                        child_pid = int(value)
-                    except ValueError:
-                        continue
-                    started = True
-                elif key == "exited":
-                    try:
-                        child_rc = int(value)
-                    except ValueError:
-                        continue
-    except OSError:
-        pass
+    text = _read_verified_elevation_text(path, identity)
+    if text is None:
+        return started, child_pid, child_rc
+    for line in text.splitlines():
+        key, _, value = line.strip().partition(" ")
+        if key == "started":
+            try:
+                child_pid = int(value)
+            except ValueError:
+                continue
+            started = True
+        elif key == "exited":
+            try:
+                child_rc = int(value)
+            except ValueError:
+                continue
     return started, child_pid, child_rc
 
 
@@ -964,6 +1176,7 @@ def _wait_for_elevated_child(
     proc: subprocess.Popen[str],
     status_path: str,
     child_pid: int | None,
+    status_identity: _FileIdentity | None = None,
 ) -> tuple[int | None, int | None]:
     """Wait for the relay and, if it died first, the child it launched.
 
@@ -974,16 +1187,22 @@ def _wait_for_elevated_child(
     removed once nothing can still be writing.
     """
     relay_rc = proc.wait()
-    _started, pid, child_rc = _read_elevation_status(status_path)
+    _started, pid, child_rc = _read_elevation_status(
+        status_path, status_identity
+    )
     child_pid = child_pid if child_pid is not None else pid
     if child_rc is None and child_pid is not None:
         while _elevated_child_running(child_pid):
-            _started, _pid, child_rc = _read_elevation_status(status_path)
+            _started, _pid, child_rc = _read_elevation_status(
+                status_path, status_identity
+            )
             if child_rc is not None:
                 break
             time.sleep(_ELEVATION_POLL_SECONDS)
         if child_rc is None:
-            _started, _pid, child_rc = _read_elevation_status(status_path)
+            _started, _pid, child_rc = _read_elevation_status(
+                status_path, status_identity
+            )
     return relay_rc, child_rc
 
 
@@ -1014,22 +1233,78 @@ def ensure_elevated(argv: list[str]) -> int | None:
     else:
         exe = sys.executable
         args_list = list(argv)
-    tmp = tempfile.mkdtemp(prefix="flint-elev-")
-    out_file = os.path.join(tmp, "stdout.txt")
-    err_file = os.path.join(tmp, "stderr.txt")
-    status_file = os.path.join(tmp, "status.txt")
+    tmp: str | None = None
+    tmp_identity: _FileIdentity | None = None
+    try:
+        tmp = tempfile.mkdtemp(prefix="flint-elev-")
+        tmp_stat = os.lstat(tmp)
+        if _is_link_or_reparse(tmp_stat):
+            raise OSError("elevation temp directory is a reparse point")
+        tmp_identity = _file_identity(tmp_stat)
+        out_file = os.path.join(tmp, "stdout.txt")
+        err_file = os.path.join(tmp, "stderr.txt")
+        status_file = os.path.join(tmp, "status.txt")
+        out_identity = _create_elevation_file(out_file)
+        err_identity = _create_elevation_file(err_file)
+        status_identity = _create_elevation_file(status_file)
+        # Re-check before handing the paths to the elevated child.  The child
+        # verifies each opened handle again; this catches a swap early.
+        dir_check = os.lstat(tmp)
+        if (
+            _is_link_or_reparse(dir_check)
+            or _file_identity(dir_check) != tmp_identity
+        ):
+            raise OSError("elevation temp directory changed")
+        for path, identity in (
+            (out_file, out_identity),
+            (err_file, err_identity),
+            (status_file, status_identity),
+        ):
+            file_check = os.lstat(path)
+            if (
+                _is_link_or_reparse(file_check)
+                or _file_identity(file_check) != identity
+            ):
+                raise OSError("elevation redirect file changed")
+    except OSError as exc:
+        _eprint(f"could not prepare elevation redirect files: {exc}")
+        if tmp is not None:
+            _remove_elevation_dir(tmp, tmp_identity)
+        return EXIT_NO_ADMIN
+    assert tmp is not None
     # Paths travel as ordinary arguments: -Verb RunAs cannot redirect the
     # child's handles, and the elevation broker is not required to preserve
-    # this process's environment block.
-    child_args = [
-        *args_list,
-        _ELEVATION_STATUS_ARG,
-        status_file,
-        _ELEVATION_STDOUT_ARG,
-        out_file,
-        _ELEVATION_STDERR_ARG,
-        err_file,
-    ]
+    # this process's environment block.  Each path is paired with the file
+    # identity the parent created (SEC-001).
+    child_args = list(args_list)
+    for path_flag, identity_flag, path, identity in (
+        (
+            _ELEVATION_STATUS_ARG,
+            _ELEVATION_STATUS_IDENTITY_ARG,
+            status_file,
+            status_identity,
+        ),
+        (
+            _ELEVATION_STDOUT_ARG,
+            _ELEVATION_STDOUT_IDENTITY_ARG,
+            out_file,
+            out_identity,
+        ),
+        (
+            _ELEVATION_STDERR_ARG,
+            _ELEVATION_STDERR_IDENTITY_ARG,
+            err_file,
+            err_identity,
+        ),
+    ):
+        child_args.extend(
+            [
+                path_flag,
+                path,
+                identity_flag,
+                _format_file_identity(identity),
+            ]
+        )
     # Build the child's command line with the Windows (MSVCRT) quoting rules
     # and hand it to Start-Process as ONE verbatim string. Wrapping every
     # argument in PowerShell single quotes used to pass the quote characters
@@ -1060,7 +1335,7 @@ def ensure_elevated(argv: list[str]) -> int | None:
         relay_exited = False
         while True:
             started, child_pid, _child_rc = _read_elevation_status(
-                status_file
+                status_file, status_identity
             )
             if started:
                 break
@@ -1069,7 +1344,7 @@ def ensure_elevated(argv: list[str]) -> int | None:
                 # before a child could report in. Re-read once in case the
                 # child wrote its status just before the relay exited.
                 started, child_pid, _child_rc = _read_elevation_status(
-                    status_file
+                    status_file, status_identity
                 )
                 relay_exited = True
                 break
@@ -1079,7 +1354,7 @@ def ensure_elevated(argv: list[str]) -> int | None:
                 # the child started at the same instant.
                 _stop_elevation_relay(proc)
                 started, child_pid, _child_rc = _read_elevation_status(
-                    status_file
+                    status_file, status_identity
                 )
                 relay_exited = True
                 break
@@ -1102,24 +1377,20 @@ def ensure_elevated(argv: list[str]) -> int | None:
         # reported ``started`` at the same instant: returning now would
         # delete the redirect directory while the write is still running.
         relay_rc, child_rc = _wait_for_elevated_child(
-            proc, status_file, child_pid
+            proc, status_file, child_pid, status_identity
         )
         # Prefer the child's own exit code; the relay mirrors it, but the
         # status file survives a relay crash.
         rc = child_rc if child_rc is not None else relay_rc
     finally:
-        try:
-            with open(out_file, encoding="utf-8", errors="replace") as fh:
-                stdout_text = fh.read()
-        except OSError:
-            pass
-        try:
-            with open(err_file, encoding="utf-8", errors="replace") as fh:
-                stderr_text = fh.read()
-        except OSError:
-            pass
+        stdout_text = (
+            _read_verified_elevation_text(out_file, out_identity) or ""
+        )
+        stderr_text = (
+            _read_verified_elevation_text(err_file, err_identity) or ""
+        )
         # Safe now: the child has exited (or never started).
-        shutil.rmtree(tmp, ignore_errors=True)
+        _remove_elevation_dir(tmp, tmp_identity)
     if stdout_text:
         _print(stdout_text.rstrip("\r\n"))
     if stderr_text:
@@ -3959,15 +4230,32 @@ def main(argv: list[str] | None = None) -> int:
     """
     explicit_argv = argv is not None
     args = list(sys.argv[1:] if argv is None else argv)
-    relay = _consume_elevation_args(args)
+    relay_paths, relay_identities = _consume_elevation_args(args)
     if not explicit_argv:
         sys.argv = [sys.argv[0], *args]
-    _redirect_elevated_output(relay.get("stdout"), relay.get("stderr"))
-    status_path = _elevation_status_begin(relay.get("status"))
+    stdout_identity = relay_identities.get("stdout")
+    stderr_identity = relay_identities.get("stderr")
+    status_identity = relay_identities.get("status")
+    if not _redirect_elevated_output(
+        relay_paths.get("stdout"),
+        relay_paths.get("stderr"),
+        stdout_identity,
+        stderr_identity,
+    ):
+        # Fail closed: tampered relay files must not let a privileged child
+        # run unobserved or write through a swapped path.
+        return EXIT_FAIL
+    status_path: str | None = None
+    if relay_paths.get("status"):
+        status_path = _elevation_status_begin(
+            relay_paths.get("status"), status_identity
+        )
+        if status_path is None:
+            return EXIT_FAIL
     try:
         rc = _main(args)
     except BaseException:
-        _elevation_status_end(status_path, EXIT_FAIL)
+        _elevation_status_end(status_path, EXIT_FAIL, status_identity)
         raise
-    _elevation_status_end(status_path, rc)
+    _elevation_status_end(status_path, rc, status_identity)
     return rc

@@ -2557,7 +2557,7 @@ def test_ensure_elevated_waits_for_a_long_operation(monkeypatch):
         ]
     )
     monkeypatch.setattr(
-        cli, "_read_elevation_status", lambda path: next(statuses)
+        cli, "_read_elevation_status", lambda path, identity=None: next(statuses)
     )
 
     assert cli.ensure_elevated(["flint", "flash"]) == cli.EXIT_OK
@@ -2575,7 +2575,9 @@ def test_ensure_elevated_prompt_timeout_reports_no_admin(monkeypatch):
     monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(cli, "_ELEVATION_PROMPT_TIMEOUT_SECONDS", 0.0)
     monkeypatch.setattr(
-        cli, "_read_elevation_status", lambda path: (False, None, None)
+        cli,
+        "_read_elevation_status",
+        lambda path, identity=None: (False, None, None),
     )
 
     assert cli.ensure_elevated(["flint", "flash"]) == cli.EXIT_NO_ADMIN
@@ -2601,11 +2603,11 @@ def test_ensure_elevated_waits_for_a_child_started_at_the_timeout(
         ]
     )
     monkeypatch.setattr(
-        cli, "_read_elevation_status", lambda path: next(statuses)
+        cli, "_read_elevation_status", lambda path, identity=None: next(statuses)
     )
     waited: list[int | None] = []
 
-    def _wait(worker, path, child_pid):
+    def _wait(worker, path, child_pid, status_identity=None):
         waited.append(child_pid)
         return 0, 0
 
@@ -2720,7 +2722,9 @@ def test_elevated_child_receives_the_same_argument_vector(
     )
     monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(
-        cli, "_read_elevation_status", lambda path: (True, 4321, 0)
+        cli,
+        "_read_elevation_status",
+        lambda path, identity=None: (True, 4321, 0),
     )
     monkeypatch.setattr(
         cli, "_wait_for_elevated_child", lambda *a: (0, 0)
@@ -2732,12 +2736,20 @@ def test_elevated_child_receives_the_same_argument_vector(
     parsed = _parse_windows_command_line(cmdline)
     assert parsed[: len(args)] == args
     relay = parsed[len(args) :]
-    assert relay[0::2] == [
-        cli._ELEVATION_STATUS_ARG,
-        cli._ELEVATION_STDOUT_ARG,
-        cli._ELEVATION_STDERR_ARG,
-    ]
-    assert all(os.path.isabs(path) for path in relay[1::2])
+    assert len(relay) == 12
+    assert relay[0] == cli._ELEVATION_STATUS_ARG
+    assert relay[2] == cli._ELEVATION_STATUS_IDENTITY_ARG
+    assert relay[4] == cli._ELEVATION_STDOUT_ARG
+    assert relay[6] == cli._ELEVATION_STDOUT_IDENTITY_ARG
+    assert relay[8] == cli._ELEVATION_STDERR_ARG
+    assert relay[10] == cli._ELEVATION_STDERR_IDENTITY_ARG
+    for path_arg, identity_arg in (
+        (relay[1], relay[3]),
+        (relay[5], relay[7]),
+        (relay[9], relay[11]),
+    ):
+        assert os.path.isabs(path_arg)
+        assert cli._parse_file_identity(identity_arg) is not None
 
 
 def test_elevated_arguments_do_not_carry_powershell_quotes(
@@ -2755,7 +2767,9 @@ def test_elevated_arguments_do_not_carry_powershell_quotes(
     )
     monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(
-        cli, "_read_elevation_status", lambda path: (True, 4321, 0)
+        cli,
+        "_read_elevation_status",
+        lambda path, identity=None: (True, 4321, 0),
     )
     monkeypatch.setattr(
         cli, "_wait_for_elevated_child", lambda *a: (0, 0)
@@ -2771,15 +2785,184 @@ def test_elevated_arguments_do_not_carry_powershell_quotes(
 def test_elevation_status_protocol_round_trip(tmp_path):
     """The elevated child advertises its PID and final exit code."""
     status = tmp_path / "status.txt"
+    identity = cli._create_elevation_file(str(status))
 
-    claimed = cli._elevation_status_begin(str(status))
+    claimed = cli._elevation_status_begin(str(status), identity)
     assert claimed == str(status)
-    cli._elevation_status_end(claimed, cli.EXIT_USAGE)
+    cli._elevation_status_end(claimed, cli.EXIT_USAGE, identity)
 
-    started, pid, rc = cli._read_elevation_status(str(status))
+    started, pid, rc = cli._read_elevation_status(str(status), identity)
     assert started
     assert pid == os.getpid()
     assert rc == cli.EXIT_USAGE
+
+
+def test_elevation_files_reject_a_swapped_identity(tmp_path):
+    """SEC-001: a file swapped after creation must never be written to."""
+    target = tmp_path / "stdout.txt"
+    identity = cli._create_elevation_file(str(target))
+    target.write_text("redirection target", encoding="utf-8")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious data", encoding="utf-8")
+    victim_identity = cli._file_identity(os.lstat(victim))
+
+    # Swapping the path for another file with a different identity is refused.
+    target.unlink()
+    victim.rename(target)
+    assert (
+        cli._open_verified_elevation_file(
+            str(target), identity, truncate=True
+        )
+        is None
+    )
+    assert target.read_text(encoding="utf-8") == "precious data"
+    assert victim_identity != identity
+    assert cli._read_verified_elevation_text(str(target), identity) is None
+    # The exact original identity still reads.
+    assert (
+        cli._read_verified_elevation_text(str(target), victim_identity)
+        == "precious data"
+    )
+
+    # Missing identity tokens fail closed rather than writing unchecked.
+    fresh = tmp_path / "fresh.txt"
+    cli._create_elevation_file(str(fresh))
+    assert cli._open_verified_elevation_file(str(fresh), None) is None
+
+
+def test_elevation_redirect_refuses_a_swapped_file(tmp_path):
+    """SEC-001: stdout redirection must not truncate a swapped victim file."""
+    out = tmp_path / "stdout.txt"
+    identity = cli._create_elevation_file(str(out))
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious data", encoding="utf-8")
+    out.unlink()
+    victim.rename(out)
+
+    ok = cli._redirect_elevated_output(str(out), None, identity, None)
+
+    assert ok is False
+    assert out.read_text(encoding="utf-8") == "precious data"
+
+
+def test_elevation_status_refuses_a_swapped_file(tmp_path):
+    """SEC-001: a swapped status path is not truncated or trusted."""
+    status = tmp_path / "status.txt"
+    identity = cli._create_elevation_file(str(status))
+    victim = tmp_path / "victim.txt"
+    victim.write_text("started 999\nexited 0\n", encoding="utf-8")
+    status.unlink()
+    victim.rename(status)
+
+    assert cli._elevation_status_begin(str(status), identity) is None
+    assert (
+        cli._read_elevation_status(str(status), identity)
+        == (False, None, None)
+    )
+    assert status.read_text(encoding="utf-8") == "started 999\nexited 0\n"
+    cli._elevation_status_end(str(status), cli.EXIT_FAIL, identity)
+    assert status.read_text(encoding="utf-8") == "started 999\nexited 0\n"
+
+
+def test_elevation_redirect_rejects_a_junction_parent(tmp_path):
+    """SEC-001: a junction swapped in for the temp directory is refused."""
+    if os.name != "nt":
+        pytest.skip("junctions are Windows-only")
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    victim = real_dir / "stdout.txt"
+    victim.write_text("precious data", encoding="utf-8")
+    created = tmp_path / "flint-elev-test"
+    created.mkdir()
+    identity = cli._create_elevation_file(str(created / "stdout.txt"))
+    (created / "stdout.txt").unlink()
+    created.rmdir()
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(created), str(real_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip(f"could not create a junction: {result.stderr}")
+
+    assert cli._is_link_or_reparse(os.lstat(created))
+    assert (
+        cli._open_verified_elevation_file(
+            str(created / "stdout.txt"), identity, truncate=True
+        )
+        is None
+    )
+    assert victim.read_text(encoding="utf-8") == "precious data"
+
+
+def test_main_fails_closed_on_a_bad_relay_identity(monkeypatch, tmp_path):
+    """SEC-001: an invalid identity stops the child before dispatch."""
+    status = tmp_path / "status.txt"
+    cli._create_elevation_file(str(status))
+    wrong = tmp_path / "other.txt"
+    wrong_identity = cli._create_elevation_file(str(wrong))
+    called: list[list[str]] = []
+    monkeypatch.setattr(
+        cli, "_main", lambda argv: called.append(argv) or cli.EXIT_OK
+    )
+
+    rc = cli.main(
+        [
+            "--version",
+            cli._ELEVATION_STATUS_ARG,
+            str(status),
+            cli._ELEVATION_STATUS_IDENTITY_ARG,
+            cli._format_file_identity(wrong_identity),
+        ]
+    )
+
+    assert rc == cli.EXIT_FAIL
+    assert called == []
+    assert status.read_text(encoding="utf-8") == ""
+
+
+def test_ensure_elevated_creates_files_with_matching_identities(
+    monkeypatch, tmp_path
+):
+    """SEC-001: the parent's identity tokens describe the files it created."""
+    proc = _FakeElevationProc()
+    captured: list[str] = []
+    created_paths: list[str] = []
+    monkeypatch.setattr(cli, "ensure_elevated", _REAL_ENSURE_ELEVATED)
+    monkeypatch.setattr(
+        cli.ctypes.windll.shell32, "IsUserAnAdmin", lambda: False
+    )
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+
+    def _capture(ps: str) -> _FakeElevationProc:
+        captured.append(ps)
+        parsed = _parse_windows_command_line(_argument_string_from_relay(ps))
+        relay = parsed[1:]
+        for index in range(0, len(relay), 4):
+            path_arg = relay[index + 1]
+            identity = cli._parse_file_identity(relay[index + 3])
+            assert identity is not None
+            st = os.lstat(path_arg)
+            assert not cli._is_link_or_reparse(st)
+            assert cli._file_identity(st) == identity
+            created_paths.append(path_arg)
+        return proc
+
+    monkeypatch.setattr(cli, "_run_elevated_relaunch", _capture)
+    monkeypatch.setattr(
+        cli,
+        "_read_elevation_status",
+        lambda path, identity=None: (True, 4321, 0),
+    )
+    monkeypatch.setattr(
+        cli, "_wait_for_elevated_child", lambda *a: (0, 0)
+    )
+
+    assert cli.ensure_elevated([sys.executable, "list"]) == cli.EXIT_OK
+    assert len(created_paths) == 3
+    assert all(not os.path.exists(path) for path in created_paths)
+    assert not os.path.exists(os.path.dirname(created_paths[0]))
 
 
 def test_elevation_relay_avoids_incompatible_start_process_redirects(
@@ -2797,7 +2980,9 @@ def test_elevation_relay_avoids_incompatible_start_process_redirects(
     )
     monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(
-        cli, "_read_elevation_status", lambda path: (True, 4321, 0)
+        cli,
+        "_read_elevation_status",
+        lambda path, identity=None: (True, 4321, 0),
     )
     monkeypatch.setattr(
         cli, "_wait_for_elevated_child", lambda *a: (0, 0)
@@ -2809,12 +2994,19 @@ def test_elevation_relay_avoids_incompatible_start_process_redirects(
     assert "-RedirectStandardError" not in ps
     parsed = _parse_windows_command_line(_argument_string_from_relay(ps))
     assert parsed[:1] == ["flash"]
-    assert parsed[1::2] == [
+    relay = parsed[1:]
+    assert len(relay) == 12
+    assert relay[0::4] == [
         cli._ELEVATION_STATUS_ARG,
         cli._ELEVATION_STDOUT_ARG,
         cli._ELEVATION_STDERR_ARG,
     ]
-    assert all(os.path.isabs(path) for path in parsed[2::2])
+    assert relay[2::4] == [
+        cli._ELEVATION_STATUS_IDENTITY_ARG,
+        cli._ELEVATION_STDOUT_IDENTITY_ARG,
+        cli._ELEVATION_STDERR_IDENTITY_ARG,
+    ]
+    assert all(os.path.isabs(path) for path in relay[1::4])
 
 
 def test_elevated_child_redirects_its_own_output(tmp_path):
@@ -2822,6 +3014,9 @@ def test_elevated_child_redirects_its_own_output(tmp_path):
     out = tmp_path / "stdout.txt"
     err = tmp_path / "stderr.txt"
     status = tmp_path / "status.txt"
+    out_identity = cli._create_elevation_file(str(out))
+    err_identity = cli._create_elevation_file(str(err))
+    status_identity = cli._create_elevation_file(str(status))
     code = (
         "import sys\n"
         "from core import cli\n"
@@ -2836,10 +3031,16 @@ def test_elevated_child_redirects_its_own_output(tmp_path):
             "--version",
             cli._ELEVATION_STATUS_ARG,
             str(status),
+            cli._ELEVATION_STATUS_IDENTITY_ARG,
+            cli._format_file_identity(status_identity),
             cli._ELEVATION_STDOUT_ARG,
             str(out),
+            cli._ELEVATION_STDOUT_IDENTITY_ARG,
+            cli._format_file_identity(out_identity),
             cli._ELEVATION_STDERR_ARG,
             str(err),
+            cli._ELEVATION_STDERR_IDENTITY_ARG,
+            cli._format_file_identity(err_identity),
         ],
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
@@ -2854,7 +3055,9 @@ def test_elevated_child_redirects_its_own_output(tmp_path):
     text = out.read_text(encoding="utf-8").replace("\r\n", "\n")
     assert "Flint" in text
     assert "RESULT ok" in text
-    started, pid, rc = cli._read_elevation_status(str(status))
+    started, pid, rc = cli._read_elevation_status(
+        str(status), status_identity
+    )
     assert started
     assert pid != os.getpid()
     assert rc == cli.EXIT_OK
@@ -2898,13 +3101,22 @@ def test_frozen_windowed_child_attaches_to_the_redirected_file(tmp_path):
 
 def test_main_reports_status_to_the_waiting_parent(tmp_path):
     status = tmp_path / "status.txt"
+    identity = cli._create_elevation_file(str(status))
 
     assert (
-        cli.main(["--version", cli._ELEVATION_STATUS_ARG, str(status)])
+        cli.main(
+            [
+                "--version",
+                cli._ELEVATION_STATUS_ARG,
+                str(status),
+                cli._ELEVATION_STATUS_IDENTITY_ARG,
+                cli._format_file_identity(identity),
+            ]
+        )
         == cli.EXIT_OK
     )
 
-    started, pid, rc = cli._read_elevation_status(str(status))
+    started, pid, rc = cli._read_elevation_status(str(status), identity)
     assert started
     assert pid == os.getpid()
     assert rc == cli.EXIT_OK
@@ -2917,6 +3129,7 @@ def test_relay_flags_are_not_visible_to_dispatch(monkeypatch, tmp_path):
         cli, "_main", lambda argv: seen.append(argv) or cli.EXIT_OK
     )
     status = tmp_path / "status.txt"
+    identity = cli._create_elevation_file(str(status))
 
     rc = cli.main(
         [
@@ -2925,12 +3138,14 @@ def test_relay_flags_are_not_visible_to_dispatch(monkeypatch, tmp_path):
             "x.iso",
             cli._ELEVATION_STATUS_ARG,
             str(status),
+            cli._ELEVATION_STATUS_IDENTITY_ARG,
+            cli._format_file_identity(identity),
         ]
     )
 
     assert rc == cli.EXIT_OK
     assert seen == [["flash", "--image", "x.iso"]]
-    assert cli._read_elevation_status(str(status))[0]
+    assert cli._read_elevation_status(str(status), identity)[0]
 
 
 def test_flash_resume_documents_job_manifest(capsys):
