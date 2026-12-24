@@ -1,11 +1,13 @@
+import gc
 import logging
 import os
 import shutil
 import threading
 import winreg
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
 
 import psutil
 import pythoncom
@@ -21,6 +23,53 @@ _OTHER_SYSTEM_CACHE: set[str] | None = None
 #: Upper bound for the volume-extents buffer (spanned volumes can overlap
 #: more than one disk; 16 is far beyond any realistic layout).
 _MAX_VOLUME_EXTENTS = 16
+
+_T = TypeVar("_T")
+_WMI_LOCK = threading.Lock()
+
+
+def _run_wmi(operation: Callable[[], _T]) -> _T:
+    """Run a WMI query and release its COM wrappers on this thread.
+
+    ``wmi`` / ``win32com`` wrap every query in cyclic reference graphs of
+    COM dispatch objects (``_wmi_namespace``, ``_wmi_class``, ``CDispatch``).
+    Those objects belong to the apartment of the thread that created them:
+    if Python's cyclic GC finalizes them on another thread -- or after the
+    creating thread called CoUninitialize -- pywin32 raises
+    CO_E_NOTINITIALIZED (0x800401f0) or crashes with an access violation.
+    CI hit both on Python 3.10 when a poller thread or a campaign worker
+    triggered GC during a WMI query.
+
+    Serialize WMI access, pause automatic GC for the duration of the query,
+    then collect the cycles in this thread while its COM apartment is still
+    initialized.  Exceptions are detached from their traceback so the frame
+    holding the COM locals cannot outlive the collection.
+    """
+    with _WMI_LOCK:
+        pythoncom.CoInitialize()
+        gc_was_enabled = gc.isenabled()
+        if gc_was_enabled:
+            gc.disable()
+        outcome: list[_T] = []
+        failure: BaseException | None = None
+        try:
+            try:
+                outcome.append(operation())
+            except BaseException as exc:
+                failure = exc.with_traceback(None)
+                failure.__context__ = None
+                failure.__cause__ = None
+            # The operation's frame is gone here (or detached above), so any
+            # cyclic COM wrappers it created are unreachable. Collect them
+            # now, on the thread that owns the COM apartment.
+            gc.collect()
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+            pythoncom.CoUninitialize()
+        if failure is not None:
+            raise failure from None
+        return outcome[0]
 
 
 class DrivePoller(QThread):
@@ -243,7 +292,8 @@ class DriveDetector:
         except OSError:
             # No registry value (pagefile managed automatically) is normal.
             pass
-        try:
+        def _query_boot_volumes() -> set[str]:
+            volumes: set[str] = set()
             conn = wmi.WMI()
             for vol in conn.Win32_Volume():
                 if not (
@@ -255,7 +305,11 @@ class DriveDetector:
                 if len(letter) >= 2 and letter[1] == ":":
                     path = self._physical_drive_for_letter(letter[0])
                     if path:
-                        found.add(path)
+                        volumes.add(path)
+            return volumes
+
+        try:
+            found.update(_run_wmi(_query_boot_volumes))
         except Exception:
             logger.debug("boot/system volume lookup failed", exc_info=True)
         _OTHER_SYSTEM_CACHE = set(found)
@@ -301,34 +355,42 @@ class DriveDetector:
             raise RuntimeError(
                 "system disk could not be identified; refusing to enumerate"
             )
-        conn = wmi.WMI()
-        result: list[dict[str, Any]] = []
-        for disk in conn.Win32_DiskDrive():
-            if not self._is_removable(disk):
-                continue
-            device_id = getattr(disk, "DeviceID", "") or ""
-            if device_id in system_disks:
-                logger.info(
-                    "skipping system disk %s in drive listing", device_id
+
+        def _query_drives() -> list[dict[str, Any]]:
+            conn = wmi.WMI()
+            result: list[dict[str, Any]] = []
+            for disk in conn.Win32_DiskDrive():
+                if not self._is_removable(disk):
+                    continue
+                device_id = getattr(disk, "DeviceID", "") or ""
+                if device_id in system_disks:
+                    logger.info(
+                        "skipping system disk %s in drive listing", device_id
+                    )
+                    continue
+                letters = self._drive_letters(disk)
+                size = getattr(disk, "Size", None)
+                size_bytes = int(size) if size else 0
+                result.append(
+                    {
+                        "name": getattr(disk, "Caption", "") or "",
+                        "letter": letters[0] if letters else "",
+                        "letters": letters,
+                        "size_bytes": size_bytes,
+                        "size_gb": (
+                            round(size_bytes / 1_000_000_000)
+                            if size_bytes
+                            else 0
+                        ),
+                        "bus_type": getattr(disk, "InterfaceType", "") or "USB",
+                        "model": getattr(disk, "Model", "") or "",
+                        "serial": getattr(disk, "SerialNumber", "") or "",
+                        "physical_path": getattr(disk, "DeviceID", "") or "",
+                    }
                 )
-                continue
-            letters = self._drive_letters(disk)
-            size = getattr(disk, "Size", None)
-            size_bytes = int(size) if size else 0
-            result.append(
-                {
-                    "name": getattr(disk, "Caption", "") or "",
-                    "letter": letters[0] if letters else "",
-                    "letters": letters,
-                    "size_bytes": size_bytes,
-                    "size_gb": round(size_bytes / 1_000_000_000) if size_bytes else 0,
-                    "bus_type": getattr(disk, "InterfaceType", "") or "USB",
-                    "model": getattr(disk, "Model", "") or "",
-                    "serial": getattr(disk, "SerialNumber", "") or "",
-                    "physical_path": getattr(disk, "DeviceID", "") or "",
-                }
-            )
-        return result
+            return result
+
+        return _run_wmi(_query_drives)
 
     @staticmethod
     def _disk_extents_for_letter(letter: str) -> list[str] | None:

@@ -11,6 +11,7 @@ hardware or volume is touched.
 """
 
 import ctypes
+import gc
 import logging
 import sys
 import threading
@@ -497,6 +498,97 @@ def test_other_system_disks_include_pagefile_and_boot_volumes(monkeypatch):
         r"\\.\PHYSICALDRIVE0",
         r"\\.\PHYSICALDRIVE2",
     }
+
+
+def test_run_wmi_collects_cyclic_com_trash_on_calling_thread(monkeypatch):
+    events: list[tuple[str, int]] = []
+    com_calls: list[str] = []
+
+    class _ComWrapper:
+        def __init__(self) -> None:
+            self.cycle = self
+
+        def __del__(self) -> None:
+            events.append(("del", threading.get_ident()))
+
+    monkeypatch.setattr(
+        drives.pythoncom, "CoInitialize", lambda: com_calls.append("init")
+    )
+    monkeypatch.setattr(
+        drives.pythoncom, "CoUninitialize", lambda: com_calls.append("uninit")
+    )
+
+    def query() -> list[dict[str, bool]]:
+        _trash = _ComWrapper()
+        return [{"ok": True}]
+
+    assert drives._run_wmi(query) == [{"ok": True}]
+    assert events == [("del", threading.get_ident())]
+    assert com_calls == ["init", "uninit"]
+    assert gc.isenabled()
+
+
+def test_run_wmi_cleans_up_and_reraises_without_inner_traceback(monkeypatch):
+    events: list[tuple[str, int]] = []
+
+    class _ComWrapper:
+        def __init__(self) -> None:
+            self.cycle = self
+
+        def __del__(self) -> None:
+            events.append(("del", threading.get_ident()))
+
+    class _QueryFailure(RuntimeError):
+        pass
+
+    monkeypatch.setattr(drives.pythoncom, "CoInitialize", lambda: None)
+    monkeypatch.setattr(drives.pythoncom, "CoUninitialize", lambda: None)
+
+    def query() -> list[dict[str, bool]]:
+        _trash = _ComWrapper()
+        raise _QueryFailure("wmi query failed")
+
+    with pytest.raises(_QueryFailure, match="wmi query failed") as excinfo:
+        drives._run_wmi(query)
+    assert events == [("del", threading.get_ident())]
+    assert excinfo.value.__context__ is None
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__traceback__ is not None
+    assert gc.isenabled()
+
+
+def test_run_wmi_finalizes_trash_on_the_thread_that_created_it(monkeypatch):
+    events: list[tuple[str, int]] = []
+    worker_ident: list[int] = []
+
+    class _ComWrapper:
+        def __init__(self) -> None:
+            self.cycle = self
+
+        def __del__(self) -> None:
+            events.append(("del", threading.get_ident()))
+
+    monkeypatch.setattr(drives.pythoncom, "CoInitialize", lambda: None)
+    monkeypatch.setattr(drives.pythoncom, "CoUninitialize", lambda: None)
+
+    def worker() -> None:
+        worker_ident.append(threading.get_ident())
+
+        def query() -> list[dict[str, bool]]:
+            _trash = _ComWrapper()
+            return [{"ok": True}]
+
+        drives._run_wmi(query)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+
+    assert worker_ident and worker_ident[0] != threading.get_ident()
+    assert events == [("del", worker_ident[0])]
+    # A later collection on the main thread has no COM trash left to run.
+    gc.collect()
+    assert events == [("del", worker_ident[0])]
 
 
 # ------------------------------------------------------- WMI detector path ----
