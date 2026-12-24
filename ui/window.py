@@ -67,7 +67,6 @@ from core.backup import BackupWorker
 from core.bootcheck import probe_bootability
 from core.clone import CloneWorker
 from core.deviceio import shell32, user32
-from core.diskpart import resolve_write_mode
 from core.drives import DriveDetector, DrivePoller
 from core.eject import TRANSIENT_FAILURES, eject_drive
 from core.fleet import FleetSession
@@ -82,6 +81,12 @@ from core.history import (
 from core.identity import DriveIdentity, matches_drive
 from core.log import apply_log_level
 from core.paths import APP_DIR
+from core.preflight import (
+    drive_capacity,
+    fat32_preflight,
+    serial_tail,
+    source_on_target_error,
+)
 from core.update_keys import UPDATE_PUBLIC_KEYS
 from core.update_manifest import (
     UpdateManifest,
@@ -1079,10 +1084,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _serial_tail(drive: dict[str, Any]) -> str | None:
-        serial = (drive.get("serial") or "").strip()
-        if len(serial) >= 4:
-            return serial[-4:]
-        return serial or None
+        return serial_tail(drive)
 
     @staticmethod
     def _is_elevated() -> bool:
@@ -3731,15 +3733,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _drive_capacity(drive: dict[str, Any]) -> int:
-        """Exact capacity in bytes (mirrors core.cli._drive_capacity).
-
-        Prefers the detector's raw ``size_bytes``; the rounded
-        ``size_gb * 1e9`` is only a fallback for older records.
-        """
-        size = drive.get("size_bytes")
-        if isinstance(size, (int, float)) and size > 0:
-            return int(size)
-        return int((drive.get("size_gb") or 0) * 1_000_000_000)
+        """Exact capacity in bytes (shared with the CLI)."""
+        return drive_capacity(drive)
 
     def _refuse_if_system_disk(self, drive: dict[str, Any] | None) -> bool:
         """B02: final system-disk re-check before a destructive start.
@@ -3781,23 +3776,9 @@ class MainWindow(QMainWindow):
         """
         if not image or not drive:
             return False
-        from core.drives import DiskRelation, disk_relation
-
-        relation = disk_relation(
-            image, str(drive.get("physical_path") or "")
-        )
-        if relation is DiskRelation.SAME_DISK:
-            self._progress.set_error(
-                "The image is stored on the target drive \u2014 copy it "
-                "elsewhere first: the drive is about to be erased."
-            )
-            return True
-        if relation is DiskRelation.UNKNOWN:
-            self._progress.set_error(
-                "Could not determine which drive holds the image \u2014 "
-                "refusing to erase the target. Move the image to a local "
-                "drive or a network share and retry."
-            )
+        problem = source_on_target_error(image, drive, style="gui")
+        if problem:
+            self._progress.set_error(problem)
             return True
         return False
 
@@ -4046,33 +4027,11 @@ class MainWindow(QMainWindow):
         # Use the same effective-mode resolution as the writer: an "auto"
         # image that lands on DD writes no filesystem, so FAT32's 4 GiB
         # per-file limit does not apply to it.
-        try:
-            effective_mode = resolve_write_mode(str(mode), image)
-        except Exception:
-            logger.debug(
-                "could not resolve write mode for %s", image, exc_info=True
-            )
-            effective_mode = str(mode)
-        if effective_mode != "dd" and filesystem == "fat32":
-            largest = iso_mod.largest_iso_file_size(image)
-            if largest is None:
-                return (
-                    None,
-                    (
-                        "Could not inspect the image's file sizes \u2014 a "
-                        "FAT32 copy cannot be proven safe. Pick NTFS or "
-                        "exFAT in Expert mode, or write raw (DD)."
-                    ),
-                )
-            if largest > 0xFFFFFFFF:
-                return (
-                    None,
-                    (
-                        "The image contains a file over 4 GiB \u2014 FAT32 "
-                        "cannot store it. Pick NTFS or exFAT in Expert mode, "
-                        "or write raw (DD)."
-                    ),
-                )
+        fat32_problem = fat32_preflight(
+            image, str(filesystem), str(mode), style="gui"
+        )
+        if fat32_problem:
+            return None, fat32_problem
         kwargs: dict[str, Any] = {
             "verify_after_write": self._verify_toggle.isChecked(),
             "verify_sha256": self._verify_sha_toggle.isChecked(),

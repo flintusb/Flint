@@ -1188,81 +1188,28 @@ def _is_system_disk(
 
 
 def _drive_capacity(drive: dict[str, Any]) -> int:
-    """Exact drive capacity in bytes.
+    """Exact drive capacity in bytes (shared with the GUI)."""
+    from core.preflight import drive_capacity
 
-    Prefers the detector's raw ``size_bytes`` (no rounding); falls back to
-    the rounded ``size_gb * 1e9`` for drive records that predate it."""
-    size = drive.get("size_bytes")
-    if isinstance(size, (int, float)) and size > 0:
-        return int(size)
-    return int(drive.get("size_gb", 0) * 1_000_000_000)
+    return drive_capacity(drive)
 
 
 def _payload_capacity_problem(
     payload: str, drive: dict[str, Any]
 ) -> str | None:
     """A-04: refuse a payload that cannot fit, using its extracted size."""
-    from core.deviceio import sector_aligned
+    from core.preflight import payload_capacity_problem
 
-    try:
-        size = os.path.getsize(payload)
-    except OSError as exc:
-        return f"could not read {os.path.basename(payload)}: {exc}"
-    capacity = _drive_capacity(drive)
-    # Raw writes pad the last chunk to a whole sector, so the drive must
-    # hold the padded length, not just the bare image.
-    required = sector_aligned(size)
-    if required > capacity:
-        padding = (
-            f", {required:,} bytes with final sector padding"
-            if required != size
-            else ""
-        )
-        return (
-            f"image is larger than target {_serial_of(drive)} "
-            f"({size:,} bytes{padding} vs {capacity:,} bytes)"
-        )
-    return None
+    return payload_capacity_problem(payload, drive)
 
 
 def _fat32_preflight(
     image: str, filesystem: str, write_mode: str
 ) -> str | None:
-    """A-07: fail before formatting when FAT32 cannot hold the payload.
+    """A-07: fail before formatting when FAT32 cannot hold the payload."""
+    from core.preflight import fat32_preflight
 
-    Returns an error message, or ``None`` when the write may proceed.  A
-    pure-UDF image has no readable ISO9660 tree, so its largest file size
-    is unknown; in that case fail closed rather than partition the drive
-    and discover the >4 GiB file halfway through the copy.
-    """
-    if (filesystem or "").strip().lower() != "fat32":
-        return None
-    from core.diskpart import resolve_write_mode
-    from core.iso import largest_iso_file_size
-
-    try:
-        effective = resolve_write_mode(write_mode, image)
-    except Exception:
-        logger.debug(
-            "could not resolve write mode for FAT32 preflight",
-            exc_info=True,
-        )
-        return None
-    if effective == "dd":
-        return None
-    largest = largest_iso_file_size(image)
-    if largest is None:
-        return (
-            "could not inspect the image's file sizes (no readable "
-            "ISO9660 tree), so a FAT32 copy cannot be proven safe. "
-            "Pick NTFS or exFAT in --filesystem, or write raw (DD)."
-        )
-    if largest > 0xFFFFFFFF:
-        return (
-            "the image contains a file over 4 GiB — FAT32 cannot store "
-            "it. Pick NTFS or exFAT in --filesystem, or write raw (DD)."
-        )
-    return None
+    return fat32_preflight(image, filesystem, write_mode)
 
 
 def _check_fake_drive(drive: dict[str, Any], assume_yes: bool) -> int | None:
@@ -1289,31 +1236,16 @@ def _check_fake_drive(drive: dict[str, Any], assume_yes: bool) -> int | None:
 
 
 def _source_on_target_error(image: str, drive: dict[str, Any]) -> str | None:
-    """Why *image* may not be written to *drive*, or None when it is safe.
+    """Why *image* may not be written to *drive*, or None when it is safe."""
+    from core.preflight import source_on_target_error
 
-    Same policy as the writer and GUI: a proven same-disk source is
-    refused, and so is a local source whose disk cannot be determined
-    ("could not check" is not "different"); network sources are allowed.
-    """
-    from core.drives import DiskRelation, disk_relation
-
-    relation = disk_relation(image, str(drive.get("physical_path") or ""))
-    if relation is DiskRelation.SAME_DISK:
-        return (
-            "the image is stored on the target drive \u2014 copy it "
-            "elsewhere first (the drive is about to be erased)"
-        )
-    if relation is DiskRelation.UNKNOWN:
-        return (
-            "could not determine which drive holds the image \u2014 refusing "
-            "to erase the target; move it to a local drive or a network "
-            "share and retry"
-        )
-    return None
+    return source_on_target_error(image, drive)
 
 
 def _serial_of(drive: dict[str, Any]) -> str:
-    return drive.get("serial") or drive.get("name") or ""
+    from core.preflight import serial_of
+
+    return serial_of(drive)
 
 
 def _identity_of(drive: dict[str, Any]) -> Any:
@@ -1324,20 +1256,15 @@ def _identity_of(drive: dict[str, Any]) -> Any:
 
 
 def _drive_letters(drive: dict[str, Any]) -> list[str]:
-    letters = drive.get("letters") or (
-        [drive["letter"]] if drive.get("letter") else []
-    )
-    return [str(letter) for letter in letters]
+    from core.preflight import drive_letters
+
+    return drive_letters(drive)
 
 
 def _display_letters(drive: dict[str, Any]) -> str:
-    letters = []
-    for letter in _drive_letters(drive):
-        value = letter.rstrip("\\")
-        if len(value) == 1 and value.isalpha():
-            value += ":"
-        letters.append(value)
-    return ",".join(letters) or "-"
+    from core.preflight import display_letters
+
+    return display_letters(drive)
 
 
 def _record_flash_history(
