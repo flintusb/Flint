@@ -106,21 +106,33 @@ def test_release_taskbar_is_idempotent(monkeypatch):
 
 def _fake_taskbar(
     calls: list[str], hrinit_result: int = 0
-) -> tuple[ctypes.Array[ctypes.c_void_p], ctypes.Array[ctypes.c_void_p]]:
+) -> tuple[
+    ctypes.Array[ctypes.c_void_p],
+    ctypes.Array[ctypes.c_void_p],
+    list[Any],
+]:
     """Build a COM-like object whose vtable is separate from the object.
 
     The object is exactly 0x50 bytes (ten pointer slots), matching the
     allocation in the RR-04 crash dump. Slot 10 is one element past the
     object, so reading it through the object would be an out-of-bounds
     read; reading it through the vtable is valid.
+
+    The returned keepalive list holds the ctypes callback thunks.  If those
+    objects are garbage-collected while the vtable still points at their
+    thunks, the next call jumps into freed memory (0xc000001d / access
+    violation, observed in CI on Python 3.10).
     """
+    callbacks: list[Any] = []
 
     def callback(name: str, *argtypes: object, result: int = 0):
         def fn(*args: object) -> int:
             calls.append(name)
             return result
 
-        return ctypes.WINFUNCTYPE(ctypes.HRESULT, *argtypes)(fn)
+        cb = ctypes.WINFUNCTYPE(ctypes.HRESULT, *argtypes)(fn)
+        callbacks.append(cb)
+        return cb
 
     vtable = (ctypes.c_void_p * 12)()
     vtable[2] = ctypes.cast(
@@ -152,7 +164,7 @@ def _fake_taskbar(
 
     obj = (ctypes.c_void_p * 10)()
     obj[0] = ctypes.cast(vtable, ctypes.c_void_p).value
-    return obj, vtable
+    return obj, vtable, callbacks
 
 
 class _FakeOle32:
@@ -193,7 +205,7 @@ def test_com_vtable_resolves_vtable_not_object():
     from ui import window as window_mod
 
     calls: list[str] = []
-    obj, vtable = _fake_taskbar(calls)
+    obj, vtable, _callbacks = _fake_taskbar(calls)
     resolved = window_mod._com_vtable(ctypes.c_void_p(ctypes.addressof(obj)))
     assert resolved is not None
     assert resolved[2] == vtable[2]
@@ -226,7 +238,7 @@ def test_init_taskbar_uses_vtable_and_releases(monkeypatch):
     from ui import window as window_mod
 
     calls: list[str] = []
-    obj, _ = _fake_taskbar(calls)
+    obj, _vtable, _callbacks = _fake_taskbar(calls)
     ole = _FakeOle32(ctypes.addressof(obj))
     monkeypatch.setattr(window_mod.ctypes.windll, "ole32", ole)
     fake = _window_stub()
@@ -257,7 +269,7 @@ def test_init_taskbar_releases_when_hrinit_fails(monkeypatch):
     from ui import window as window_mod
 
     calls: list[str] = []
-    obj, _ = _fake_taskbar(calls, hrinit_result=1)
+    obj, _vtable, _callbacks = _fake_taskbar(calls, hrinit_result=1)
     ole = _FakeOle32(ctypes.addressof(obj))
     monkeypatch.setattr(window_mod.ctypes.windll, "ole32", ole)
     fake = _window_stub()
