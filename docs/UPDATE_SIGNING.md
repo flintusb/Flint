@@ -15,7 +15,7 @@ are in `core/update_keys.py`. The client contains **public keys only**.
 `flint-update.json` is canonical JSON (sorted keys, no whitespace):
 
 ```json
-{"alg":"rsa-sha256","asset":"flint.exe","key_id":"flint-release-1","length":<exact byte length>,"sha256":"<64 hex>","tag":"v2.1.9"}
+{"alg":"rsa-sha256","asset":"flint.exe","key_id":"flint-release-1","length":<exact byte length>,"sha256":"<64 hex>","tag":"v2.1.10"}
 ```
 
 `length` must be the exact byte length of the executable being signed; it is
@@ -169,7 +169,7 @@ python scripts/update_signing.py release `
 
 ## 7. What remains for production
 
-- [x] A real tag release attached the signed manifest assets: v2.1.9 ships
+- [x] A real tag release attached the signed manifest assets: v2.1.10 ships
   `flint-update.json` / `flint-update.json.sig`, the manifest verifies against
   the pinned `flint-release-1` key, and the released `flint.exe` matches its
   signed length and SHA-256 (verified 2026-12-20).

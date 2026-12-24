@@ -11,7 +11,7 @@ per line, produced by the PowerShell snippet in ``docs/UPDATE_SIGNING.md``::
 Run from the repository root, for example::
 
     python scripts/update_signing.py release --exe dist/flint.exe `
-        --tag v2.1.9 --key-id flint-release-1 --key-file C:\\keys\\flint.key
+        --tag v2.1.10 --key-id flint-release-1 --key-file C:\\keys\\flint.key
 
 Subcommands: ``build``, ``sign``, ``release``, ``public``, ``verify``,
 ``selfcheck``.
