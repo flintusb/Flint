@@ -87,27 +87,11 @@ from core.preflight import (
     serial_tail,
     source_on_target_error,
 )
-from core.update_keys import UPDATE_PUBLIC_KEYS
-from core.update_manifest import (
-    UpdateManifest,
-    UpdateManifestError,
-    verify_artifact,
-)
-from core.updates import (
-    ManifestFetchWorker,
-    UpdateCheckWorker,
-    UpdateDownloadWorker,
-    compare_version,
-    default_download_path,
-    release_executable,
-    release_manifest_assets,
-    version_from_tag,
-)
 from core.verify import VerifyWorker
-from core.version import APP_VERSION
 from core.wipe import WipeWorker
 from core.writer import DEFAULT_CHUNK_SIZE, UsbWriter
 from ui import dialogs, style
+from ui.updates_controller import UpdateController
 from ui.widgets import (
     _HELP_TIPS,
     DriveChip,
@@ -294,11 +278,6 @@ class MainWindow(QMainWindow):
         self._fleet_busy = False
         self._fleet_image_index = 0
         self._fleet_drive: dict[str, Any] | None = None
-        self._update_checker: UpdateCheckWorker | None = None
-        self._update_downloader: UpdateDownloadWorker | None = None
-        self._manifest_fetcher: ManifestFetchWorker | None = None
-        self._pending_update_path = ""
-        self._pending_update_manifest: UpdateManifest | None = None
         # W4: the image the writer is actually flashing. Queue and fleet runs
         # write images that were never loaded into the drop zone, so the
         # report/history/copy-report must not name the drop-zone selection.
@@ -391,6 +370,21 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_main())
 
         self.setCentralWidget(central)
+        # The update workflow owns its own workers/lifecycle; callbacks keep
+        # dialogs and progress routed through the window (and respect the
+        # shutdown dialog suppression).
+        self._updates = UpdateController(
+            self,
+            completion=lambda *a, **k: self._completion(*a, **k),
+            progress=self._progress,
+            set_taskbar_progress=lambda pct: self._set_taskbar_progress(pct),
+            set_cancel_enabled=lambda enabled: self._cancel_btn.setEnabled(
+                enabled
+            ),
+            retire=lambda worker: self._retire(worker),
+            is_busy=lambda: self._busy(),
+            friendly_error=lambda msg: self._friendly_error(msg),
+        )
         self.setAcceptDrops(True)
         self._soften_minimum_widths()
         if screen is not None:
@@ -703,18 +697,7 @@ class MainWindow(QMainWindow):
             # _shutdown has to join them, so closing must be blocked on
             # them as well.
             or (self._fake_worker is not None and self._fake_worker.isRunning())
-            or (
-                self._update_checker is not None
-                and self._update_checker.isRunning()
-            )
-            or (
-                self._update_downloader is not None
-                and self._update_downloader.isRunning()
-            )
-            or (
-                self._manifest_fetcher is not None
-                and self._manifest_fetcher.isRunning()
-            )
+            or self._updates.busy()
         )
 
     def _busy(self) -> bool:
@@ -1530,7 +1513,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         update_action = menu.addAction("Check for updates\u2026")
         assert update_action is not None
-        update_action.setEnabled(self._update_checker is None)
+        update_action.setEnabled(not self._updates.checking())
         update_action.triggered.connect(self._on_check_updates_clicked)
         return menu
 
@@ -2633,10 +2616,7 @@ class MainWindow(QMainWindow):
             self._wipe_worker,
             self._backup_worker,
             self._clone_worker,
-            self._update_checker,
-            self._update_downloader,
-            self._manifest_fetcher,
-        ) + tuple(zone_workers)
+        ) + self._updates.live_workers() + tuple(zone_workers)
         # Cancel and wait for every live worker with the event loop pumping.
         # Never destroy a running QThread (that aborts the process and
         # abandons the drive mid-write); if a worker is still alive after the
@@ -2655,6 +2635,7 @@ class MainWindow(QMainWindow):
             QApplication.processEvents()
             if time.monotonic() > deadline:
                 break
+        self._updates.detach_workers()
         for worker in active:
             if worker is None:
                 continue
@@ -3911,8 +3892,7 @@ class MainWindow(QMainWindow):
             self._backup_worker.cancel()
         if self._clone_worker is not None:
             self._clone_worker.cancel()
-        if self._update_downloader is not None:
-            self._update_downloader.cancel()
+        self._updates.cancel()
         self._cancel_btn.setEnabled(False)
         if self._writing:
             # Acknowledge the request: the worker stops at its next
@@ -5066,300 +5046,11 @@ class MainWindow(QMainWindow):
         self._resume_banner.setVisible(False)
 
     def _on_check_updates_clicked(self) -> None:
-        if self._update_checker is not None:
-            return
-        worker = UpdateCheckWorker()
-        self._update_checker = worker
-        worker.finished_check.connect(
-            lambda ok, msg, rel, w=worker: self._on_update_check_done(
-                ok, msg, rel, w
-            )
-        )
-        worker.start()
-
-    def _on_update_check_done(
-        self,
-        ok: bool,
-        message: str,
-        release: object,
-        worker: QThread | None = None,
-    ) -> None:
-        # T4: retire instead of dropping the last reference - the signal is
-        # emitted as the last statement of run(), so letting the QThread be
-        # garbage-collected here can destroy it while run() is still on the
-        # stack. Every other completion handler already uses _retire.
-        if worker is not None:
-            self._retire(worker)
-        self._update_checker = None
-        if not ok:
-            dialogs.inform(
-                self,
-                kind="warning",
-                title="Update check failed",
-                message=message or "Could not check for updates.",
-            )
-            return
-        data = release if isinstance(release, dict) else {}
-        tag = str(data.get("tag_name") or "")
-        latest = version_from_tag(tag)
-        if compare_version(APP_VERSION, latest) != -1:
-            dialogs.inform(
-                self,
-                kind="success",
-                title="Flint is up to date",
-                message=(
-                    f"You're running the latest version ({APP_VERSION})."
-                ),
-            )
-            return
-        asset = release_executable(data)
-        if asset is None:
-            dialogs.inform(
-                self,
-                kind="warning",
-                title="Update available",
-                message=(
-                    f"Flint {latest} is available (you have {APP_VERSION}), "
-                    "but no flint.exe asset was found on the release page."
-                ),
-            )
-            return
-        downloadable = asset.get("browser_download_url") or ""
-        if not UPDATE_PUBLIC_KEYS:
-            dialogs.inform(
-                self,
-                kind="warning",
-                title="Update available",
-                message=(
-                    f"Flint {latest} is available (you have {APP_VERSION}), "
-                    "but this build has no release signing key configured, "
-                    "so it cannot verify an update.\n\n"
-                    "Download it from the release page and verify the "
-                    "published SHA-256 manually."
-                ),
-            )
-            return
-        if release_manifest_assets(data) is None:
-            dialogs.inform(
-                self,
-                kind="warning",
-                title="Update available",
-                message=(
-                    f"Flint {latest} is available (you have {APP_VERSION}), "
-                    "but the release publishes no signed update manifest, "
-                    "so Flint will not download it automatically.\n\n"
-                    "Download it from the release page and verify the "
-                    "published SHA-256 manually."
-                ),
-            )
-            return
-        result = self._completion(
-            self,
-            kind="warning",
-            title="Update available",
-            message=(
-                f"Flint {latest} is available (you have {APP_VERSION}).\n\n"
-                "The new version will be downloaded and verified against "
-                "the release's signed manifest before you can run it."
-            ),
-            buttons=[
-                ("Download", "primary", "download"),
-                ("Later", "ghost", "close"),
-            ],
-        )
-        if result == "download" and downloadable:
-            self._start_update_download(
-                downloadable, default_download_path(latest), data
-            )
-
-    def _start_update_download(
-        self, url: str, dest: str, release: dict[str, Any]
-    ) -> None:
-        # T6: guard the manifest fetch too. The one-shot auto-check timer can
-        # fire while this dialog's result is still being processed, and
-        # overwriting a live _manifest_fetcher would destroy a running
-        # QThread and leave both signals connected.
-        if (
-            self._update_downloader is not None
-            or self._manifest_fetcher is not None
-        ):
-            return
-        self._pending_update_url = url
-        self._pending_update_dest = dest
-        worker = ManifestFetchWorker(release, APP_VERSION)
-        self._manifest_fetcher = worker
-        worker.finished_manifest.connect(self._on_manifest_fetched)
-        worker.start()
-
-    def _on_manifest_fetched(
-        self, ok: bool, message: str, manifest: object
-    ) -> None:
-        fetcher = self._manifest_fetcher
-        self._manifest_fetcher = None
-        if fetcher is not None:
-            self._retire(fetcher)
-        if not ok or not isinstance(manifest, UpdateManifest):
-            self._completion(
-                self,
-                kind="error",
-                title="Update verification failed",
-                message=(
-                    (message or "The update manifest could not be verified.")
-                    + "\n\nThe update was not downloaded."
-                ),
-                buttons=[("Close", "primary", "close")],
-            )
-            return
-        self._begin_update_download(
-            self._pending_update_url,
-            self._pending_update_dest,
-            manifest,
-        )
-
-    def _begin_update_download(
-        self,
-        url: str,
-        dest: str,
-        manifest: UpdateManifest,
-    ) -> None:
-        if self._update_downloader is not None:
-            return
-        worker = UpdateDownloadWorker(
-            url, dest, manifest.sha256, expected_size=manifest.length
-        )
-        self._update_downloader = worker
-        self._pending_update_path = dest
-        self._pending_update_manifest = manifest
-        # The digest and length came from a signature-verified manifest, so
-        # this download is authenticated (unlike the old sidecar-only flow).
-        self._pending_update_verified = True
-        worker.progress.connect(self._on_update_download_progress)
-        worker.finished_download.connect(
-            lambda ok, res, w=worker: self._on_update_download_done(ok, res, w)
-        )
-        worker.start()
-        self._cancel_btn.setEnabled(True)
-        self._progress.reset()
-        self._progress.set_phase("Downloading update\u2026")
-
-    def _on_update_download_progress(self, done: int, total: int) -> None:
-        pct = done / total * 100.0 if total > 0 else 0.0
-        self._progress.set_progress(pct)
-        self._set_taskbar_progress(pct)
-
-    def _on_update_download_done(
-        self, ok: bool, result: str, worker: QThread | None = None
-    ) -> None:
-        # T4: see _on_update_check_done - retire, never drop the reference.
-        if worker is not None:
-            self._retire(worker)
-        self._update_downloader = None
-        self._cancel_btn.setEnabled(False)
-        self._set_taskbar_progress(None)
-        if not ok:
-            if result == "cancelled":
-                # A user-requested cancel is not a download failure.
-                self._progress.set_warning("Update download cancelled")
-                return
-            self._progress.set_error(
-                self._friendly_error(result or "Update download failed")
-            )
-            self._completion(
-                self,
-                kind="error",
-                title="Update download failed",
-                message=result or "The update could not be downloaded.",
-                buttons=[("Close", "primary", "close")],
-            )
-            return
-        self._progress.set_done()
-        self._progress.set_title("Update ready")
-        manifest = getattr(self, "_pending_update_manifest", None)
-        if manifest is not None:
-            try:
-                # Defence in depth: the worker already checked these values,
-                # but the file is re-verified against the signed manifest
-                # before the user is told it is safe to run.
-                verify_artifact(self._pending_update_path, manifest)
-            except UpdateManifestError as exc:
-                self._progress.set_error(str(exc))
-                self._completion(
-                    self,
-                    kind="error",
-                    title="Update verification failed",
-                    message=f"{exc}\n\nDo not run the downloaded file.",
-                    buttons=[("Close", "primary", "close")],
-                )
-                return
-        if getattr(self, "_pending_update_verified", False):
-            verified = (
-                "The new Flint was downloaded and verified against the "
-                "signed release manifest."
-            )
-        else:
-            verified = (
-                "The new Flint was downloaded but could NOT be verified - "
-                "do not run it."
-            )
-        choice = self._completion(
-            self,
-            kind="success",
-            title="Update downloaded",
-            message=(
-                f"{verified}\n\n"
-                "Close Flint and run the new executable to update."
-            ),
-            buttons=[
-                ("Show file", "primary", "reveal"),
-                ("Close", "ghost", "close"),
-            ],
-        )
-        if choice == "reveal":
-            parent = Path(self._pending_update_path).parent
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(parent)))
+        self._updates.check(manual=True)
 
     def _maybe_auto_check_updates(self) -> None:
         """Quiet 7-day update check: never blocks, only surfaces an update."""
-        from core.updates import should_auto_check
-
-        if self._update_checker is not None or self._busy():
-            return
-        last = settings.get("last_update_check")
-        try:
-            last_f = float(last) if last is not None else None
-        except (TypeError, ValueError):
-            last_f = None
-        if not should_auto_check(last_f):
-            return
-        settings.set_many(last_update_check=time.time())
-        worker = UpdateCheckWorker()
-        self._update_checker = worker
-        # L37: hand the worker to the handler so it can be retired, exactly
-        # like the manual check above - the signal is emitted as the last
-        # statement of run(), so the handler must not drop the reference.
-        worker.finished_check.connect(
-            lambda ok, msg, rel, w=worker: self._on_auto_update_check_done(
-                ok, msg, rel, w
-            )
-        )
-        worker.start()
-
-    def _on_auto_update_check_done(
-        self,
-        ok: bool,
-        message: str,
-        release: object,
-        worker: QThread | None = None,
-    ) -> None:
-        if worker is not None:
-            self._retire(worker)
-        self._update_checker = None
-        if not ok:
-            return
-        data = release if isinstance(release, dict) else {}
-        tag = str(data.get("tag_name") or "")
-        if compare_version(APP_VERSION, version_from_tag(tag)) == -1:
-            self._on_update_check_done(True, "", release)
+        self._updates.check(manual=False)
 
     def _mark_queue_item(self, index: int, state: str) -> None:
         item = self._queue_list.item(index)
