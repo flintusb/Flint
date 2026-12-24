@@ -3303,11 +3303,21 @@ def _cmd_report(opts: dict[str, object]) -> int:
     )
 
     if opts.get("integrity"):
-        valid, index = verify_history_integrity()
+        valid, segment, index = verify_history_integrity()
         if not valid:
-            message = f"history integrity failed at record {index}"
+            if segment and segment != "active":
+                message = (
+                    f"history integrity failed at {segment} record {index}"
+                )
+            else:
+                message = f"history integrity failed at record {index}"
             if _JSON:
-                _emit_json(type="report", integrity=False, record=index)
+                _emit_json(
+                    type="report",
+                    integrity=False,
+                    segment=segment,
+                    record=index,
+                )
             return _result("fail", message, EXIT_FAIL)
         count = len(load_history())
         if _JSON:

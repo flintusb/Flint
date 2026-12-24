@@ -212,7 +212,7 @@ def test_async_append_audited_returns_chained_record(tmp_path, monkeypatch):
     jobs[0]()
     on_disk = json.loads(h.HISTORY_PATH.read_text(encoding="utf-8"))
     assert on_disk["entries"][0]["integrity_sha256"] == rec["integrity_sha256"]
-    assert h.verify_history_integrity() == (True, None)
+    assert h.verify_history_integrity() == (True, None, None)
 
 
 def test_async_save_older_job_cannot_clear_newer_pending(
