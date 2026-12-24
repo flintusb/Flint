@@ -94,6 +94,7 @@ from core.verify import VerifyWorker
 from core.wipe import WipeWorker
 from core.writer import DEFAULT_CHUNK_SIZE, UsbWriter
 from ui import dialogs, style
+from ui.operations import OperationKind, OperationRegistry, normalize_device
 from ui.updates_controller import UpdateController
 from ui.widgets import (
     _HELP_TIPS,
@@ -158,6 +159,16 @@ _QUEUE_STATES = (
     "skipped",
 )
 _QUEUE_SEP = " \u00b7 "
+
+
+def _worker_running(worker: Any) -> bool:
+    """Whether *worker* still holds live work (signal-only fakes count)."""
+    if worker is None:
+        return False
+    check = getattr(worker, "isRunning", None)
+    if callable(check):
+        return bool(check())
+    return True
 
 
 def _clean_queue_path(text: str) -> str:
@@ -334,6 +345,8 @@ class MainWindow(QMainWindow):
         self._shutdown_done = False
         self._last_report: dict[str, Any] | None = None
         self._controls: list[QWidget] = []
+        self._operations = OperationRegistry()
+        self._operation_slots: dict[str, int] = {}
         self._writing = False
         self._write_started = 0.0
         self._write_duration = 0.0
@@ -387,6 +400,7 @@ class MainWindow(QMainWindow):
             retire=lambda worker: self._retire(worker),
             is_busy=lambda: self._busy(),
             friendly_error=lambda msg: self._friendly_error(msg),
+            operations=self._operations,
         )
         self.setAcceptDrops(True)
         self._soften_minimum_widths()
@@ -477,13 +491,13 @@ class MainWindow(QMainWindow):
         # selections, but the zone's own in-flight hash never does - it is
         # cancelled by clear/load themselves.
         self._iso_zone.set_guards(
-            clear=lambda: self._op_busy(),
-            browse=lambda: self._op_busy(),
+            clear=lambda: self._selection_guard_busy(),
+            browse=lambda: self._selection_guard_busy(),
             notice=self._refuse_busy,
         )
         self._verify_zone.set_guards(
-            clear=lambda: self._op_busy(),
-            browse=lambda: self._op_busy(),
+            clear=lambda: self._selection_guard_busy(),
+            browse=lambda: self._selection_guard_busy(),
             notice=self._refuse_busy,
         )
         # F11: the Verify page never subscribed to its own inputs, so
@@ -660,55 +674,154 @@ class MainWindow(QMainWindow):
                 return True
         return False
 
-    def _op_busy(self) -> bool:
-        """A window-level operation is in flight (drop-zone work excluded).
+    # -- operation registry helpers ---------------------------------------
 
-        This is the ``_busy()`` of SOURCE_OF_TRUTH ux-flow.md 8.3: writes,
-        wipes, backups, clones, the queue/fleet pass, pre-flight hashing
-        and the sidecar/update/digest probes. The drop zones' own hash,
-        format detection and decompression are deliberately *not* counted
-        here: ``clear_iso``/``load_iso`` cancel and retire those workers
-        themselves, so their clear/browse guards must stay clickable -
-        otherwise the image zone's (X) and click-to-browse become dead
-        controls for the whole time a large image is being read.
+    def _begin_operation(
+        self,
+        slot: str,
+        kind: OperationKind,
+        *,
+        device: str | None = None,
+        label: str = "",
+    ) -> int | None:
+        """Register a running operation under *slot* (IDLE -> STARTING -> RUNNING)."""
+        self._finish_operation(slot)
+        op, _reason = self._operations.try_start(
+            kind, device=device, owner=slot, label=label
+        )
+        if op is None:
+            return None
+        self._operations.mark_running(op.op_id)
+        self._operation_slots[slot] = op.op_id
+        return op.op_id
+
+    def _finish_operation(self, slot: str) -> None:
+        op_id = self._operation_slots.pop(slot, None)
+        if op_id is not None:
+            self._operations.finish(op_id)
+
+    def _request_cancel_operation(self, slot: str) -> None:
+        op_id = self._operation_slots.get(slot)
+        if op_id is not None:
+            self._operations.request_cancel(op_id)
+
+    def _destructive_slot_active(self) -> str | None:
+        """Slot name of the active destructive operation, if any."""
+        for slot in ("write", "wipe", "backup", "clone", "queue", "fleet"):
+            if slot in self._operation_slots:
+                return slot
+        return None
+
+    # -- derived busy predicates ------------------------------------------
+
+    def _write_in_progress(self) -> bool:
+        """Destructive storage work: writes, wipes, backups, clones, queue runs."""
+        return bool(
+            self._operations.write_in_progress()
+            or self._writing
+            or self._writer is not None
+            or self._wipe_worker is not None
+            or self._backup_worker is not None
+            or self._clone_worker is not None
+            or self._queue_active
+            or self._fleet_busy
+        )
+
+    def _local_analysis_active(self, *, include_zones: bool = True) -> bool:
+        """Image hashing/detection/sidecar work that feeds a destructive start."""
+        active = bool(
+            self._operations.local_analysis_active()
+            or _worker_running(self._hash_worker)
+            or _worker_running(self._sidecar_worker)
+            or _worker_running(self._queue_probe_worker)
+            or _worker_running(self._queue_hash_worker)
+        )
+        if include_zones and self._zone_busy():
+            active = True
+        return active
+
+    def _device_busy(self, device: str | None) -> bool:
+        """Another operation is using *device* (destructive or read-only)."""
+        if self._operations.device_busy(device):
+            return True
+        normalized = normalize_device(device)
+        if normalized is None:
+            return False
+        # Direct-poked legacy fake workers have no registry entry.
+        for worker in (self._page_verifier, self._fake_worker):
+            if worker is None:
+                continue
+            path = getattr(worker, "_drive_path", None)
+            if path is None or normalize_device(str(path)) == normalized:
+                return True
+        return False
+
+    def _destructive_start_refusal(self, device: str | None) -> str | None:
+        """Why a new destructive operation on *device* cannot start, if any."""
+        if self._write_in_progress():
+            return "Another storage write operation is already in progress"
+        if self._local_analysis_active():
+            return "An image check is still running"
+        if self._device_busy(device):
+            return "The target drive is busy with another operation"
+        return None
+
+    def _destructive_control_busy(self) -> bool:
+        """Destructive controls: blocked by writes and by feeding analysis."""
+        return self._write_in_progress() or self._local_analysis_active()
+
+    def _selection_guard_busy(self) -> bool:
+        """Zone clear/browse guards: destructive or window-level analysis.
+
+        The zone's own hash/detection/decompression is excluded because
+        clear_iso/load_iso cancel and replace those workers themselves.
+        """
+        return (
+            self._write_in_progress()
+            or self._local_analysis_active(include_zones=False)
+        )
+
+    def _read_only_start_refusal(self, device: str | None) -> str | None:
+        """Why a read-only device operation on *device* cannot start, if any."""
+        if self._write_in_progress():
+            return "Another storage operation is already in progress"
+        if self._device_busy(device):
+            return "The target drive is busy with another operation"
+        return None
+
+    def _op_busy(self) -> bool:
+        """Any window-level operation is in flight (drop-zone work excluded).
+
+        This remains the broad predicate for Esc-to-cancel and the drop-zone
+        selection guards; navigation and close use the narrower
+        :meth:`_write_in_progress` policy instead.
         """
         return bool(
-            self._writing
+            self._operations.busy()
+            or self._writing
             or self._writer is not None
             or self._page_verifier is not None
+            or self._verifier is not None
             or self._wipe_worker is not None
             or self._backup_worker is not None
             or self._clone_worker is not None
             or self._queue_active
             # U12/U14: pre-flight hashing and sidecar checks are just as
             # much "an operation in progress" as the write they precede.
-            or (self._hash_worker is not None and self._hash_worker.isRunning())
-            or (
-                self._sidecar_worker is not None
-                and self._sidecar_worker.isRunning()
-            )
-            or (
-                self._queue_probe_worker is not None
-                and self._queue_probe_worker.isRunning()
-            )
-            or (
-                self._queue_hash_worker is not None
-                and self._queue_hash_worker.isRunning()
-            )
+            or _worker_running(self._hash_worker)
+            or _worker_running(self._sidecar_worker)
+            or _worker_running(self._queue_probe_worker)
+            or _worker_running(self._queue_hash_worker)
             # W2: the counterfeit-capacity probe and the update
             # checker/downloader/digest fetcher are in-flight work too;
             # _shutdown has to join them, so closing must be blocked on
             # them as well.
-            or (self._fake_worker is not None and self._fake_worker.isRunning())
+            or _worker_running(self._fake_worker)
             or self._updates.busy()
         )
 
     def _busy(self) -> bool:
-        """``_op_busy()`` plus whatever the drop zones are still reading.
-
-        Everything that must refuse input during an operation checks this;
-        the zones' own clear/browse guards check ``_op_busy()`` only.
-        """
+        """Any work anywhere: ``_op_busy()`` plus the drop zones."""
         return self._op_busy() or self._zone_busy()
 
     def _refuse_busy(self) -> None:
@@ -811,7 +924,7 @@ class MainWindow(QMainWindow):
         return chip
 
     def _show_drive_picker(self) -> None:
-        if self._busy():
+        if self._write_in_progress():
             self._refuse_busy()
             return
         menu = QMenu(self)
@@ -889,7 +1002,7 @@ class MainWindow(QMainWindow):
         is the same read-only probe behind a confirmation, so a wrong
         click cannot touch the drive.
         """
-        if self._busy() or self._fake_worker is not None:
+        if self._write_in_progress() or self._fake_worker is not None:
             return
         drive = self._current_drive
         if drive is None:
@@ -904,6 +1017,8 @@ class MainWindow(QMainWindow):
                 "Drive capacity is unknown \u2014 nothing to probe"
             )
             return
+        if self._read_only_start_refusal(path) is not None:
+            return
         name = drive.get("model") or drive.get("name") or "this drive"
         if not dialogs.confirm(
             self,
@@ -917,6 +1032,10 @@ class MainWindow(QMainWindow):
             accept="Probe drive",
         ):
             return
+        if self._begin_operation(
+            "fake", OperationKind.PROBE, device=path, label="Capacity probe"
+        ) is None:
+            return
         worker = FakeCapacityWorker(path, reported)
         self._fake_worker = worker
         worker.result.connect(self._on_fake_capacity_result)
@@ -927,6 +1046,7 @@ class MainWindow(QMainWindow):
         if worker is None:
             return
         self._fake_worker = None
+        self._finish_operation("fake")
         self._retire(worker)
         if suspicious:
             self._completion(
@@ -967,7 +1087,7 @@ class MainWindow(QMainWindow):
         )
 
     def _select_drive(self, drive: dict[str, Any]) -> None:
-        if self._busy():
+        if self._write_in_progress():
             return
         self._current_drive = drive
         self._update_drive_ui()
@@ -1294,7 +1414,7 @@ class MainWindow(QMainWindow):
             drives = self._drives
         previous = self._drives
         self._drives = drives
-        if self._busy():
+        if self._write_in_progress():
             return
         # U11: drives used to appear and vanish silently on this tick.
         self._announce_drives(previous, drives)
@@ -1353,7 +1473,7 @@ class MainWindow(QMainWindow):
         self._show_tray_notify("Drive change", ", ".join(messages))
 
     def _request_scan(self) -> None:
-        if self._busy():
+        if self._write_in_progress():
             self._refuse_busy()
             return
         self._poller.request_scan()
@@ -1542,7 +1662,7 @@ class MainWindow(QMainWindow):
     def _show_dots_menu(self) -> None:
         # U10: the menu is navigation, not a resumable side path — it used
         # to stay fully live mid-write while the drive picker blocked.
-        if self._busy():
+        if self._write_in_progress():
             self._refuse_busy()
             return
         self._build_dots_menu().exec(QCursor.pos())
@@ -2046,13 +2166,18 @@ class MainWindow(QMainWindow):
         return scroll
 
     def _on_page_verify_start(self) -> None:
-        if self._busy():
+        drive_path = self._current_drive_path()
+        if self._read_only_start_refusal(drive_path) is not None:
             # U07: the same refusal text as the write strip uses.
             self._verify_progress.set_error(_MSG_BUSY)
             self._scroll_to_verify_progress()
             return
         if not self._current_drive:
             self._verify_progress.set_error(_MSG_NO_DRIVE)
+            self._scroll_to_verify_progress()
+            return
+        if not drive_path:
+            self._verify_progress.set_error("Drive path unavailable")
             self._scroll_to_verify_progress()
             return
         iso = self._verify_zone.path
@@ -2087,11 +2212,6 @@ class MainWindow(QMainWindow):
             )
             self._scroll_to_verify_progress()
             return
-        drive_path = self._current_drive_path()
-        if not drive_path:
-            self._verify_progress.set_error("Drive path unavailable")
-            self._scroll_to_verify_progress()
-            return
         if pasted:
             self._verify_mode.setText(
                 "Comparing against: pasted SHA-256 (whole drive)"
@@ -2100,6 +2220,15 @@ class MainWindow(QMainWindow):
             self._verify_mode.setText(
                 f"Comparing against: {os.path.basename(iso or '')}"
             )
+        if self._begin_operation(
+            "page_verify",
+            OperationKind.VERIFY,
+            device=drive_path,
+            label="Check a drive",
+        ) is None:
+            self._verify_progress.set_error(_MSG_BUSY)
+            self._scroll_to_verify_progress()
+            return
         verifier = VerifyWorker(drive_path, expected, size)
         self._page_verifier = verifier
         self._poller.suspend()
@@ -2127,7 +2256,11 @@ class MainWindow(QMainWindow):
         self._page_verifier = None
         if worker is not None:
             self._retire(worker)
-        self._poller.resume()
+        self._finish_operation("page_verify")
+        # A destructive write on another device may have started while the
+        # read-only check ran; never resume polling mid-write.
+        if not self._write_in_progress():
+            self._poller.resume()
         self._verify_start_btn.setEnabled(True)
         self._verify_cancel_btn.setEnabled(False)
         self._set_taskbar_progress(None)
@@ -2185,9 +2318,10 @@ class MainWindow(QMainWindow):
     def _on_page_verify_cancel(self) -> None:
         if self._page_verifier is not None:
             self._page_verifier.cancel()
+        self._request_cancel_operation("page_verify")
 
     def _on_nav_clicked(self, index: int) -> None:
-        if self._busy():
+        if self._write_in_progress():
             self._progress.set_warning(
                 "Complete the current operation before navigating away"
             )
@@ -2448,7 +2582,7 @@ class MainWindow(QMainWindow):
         threading.Thread(target=_run, daemon=True).start()
 
     def _on_tray_quit(self) -> None:
-        if self._busy() and not dialogs.confirm(
+        if self._write_in_progress() and not dialogs.confirm(
             self,
             kind="warning",
             title="Flint \u2014 still writing",
@@ -2687,6 +2821,7 @@ class MainWindow(QMainWindow):
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        self._operations.cancel_all()
         # A deferred auto-eject or retry must not fire once the window is
         # shutting down: the timer would open a modal on a dead window (and
         # in tests, on whichever test happens to pump events next).
@@ -2740,6 +2875,8 @@ class MainWindow(QMainWindow):
             if time.monotonic() > deadline:
                 break
         self._updates.detach_workers()
+        self._operations.shutdown()
+        self._operation_slots.clear()
         for worker in active:
             if worker is None:
                 continue
@@ -2811,27 +2948,12 @@ class MainWindow(QMainWindow):
     def _close_block_reason(self) -> str:
         """The sentence closeEvent/tray-Quit shows instead of closing.
 
-        Never a false "A write is in progress": closing is refused for a
-        pure image read, the capacity probe and an update download too,
-        and each of those gets its own honest wording.
+        Closing is refused only while destructive storage work runs;
+        background reads, analysis and updates are cancelled and joined by
+        :meth:`_shutdown` instead of blocking the close.
         """
-        if (
-            self._writing
-            or self._writer is not None
-            or self._queue_active
-            or self._page_verifier is not None
-            or self._wipe_worker is not None
-            or self._backup_worker is not None
-            or self._clone_worker is not None
-            or (self._hash_worker is not None and self._hash_worker.isRunning())
-            or (
-                self._sidecar_worker is not None
-                and self._sidecar_worker.isRunning()
-            )
-        ):
+        if self._write_in_progress():
             return "A write is in progress"
-        if self._zone_busy():
-            return "Flint is still reading the selected image"
         return "An operation is in progress"
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
@@ -2840,7 +2962,7 @@ class MainWindow(QMainWindow):
             f"closeEvent writing={self._writing} "
             f"visible={self.isVisible()}"
         )
-        if self._busy():
+        if self._write_in_progress():
             event.ignore()
             reason = self._close_block_reason()
             body = (
@@ -3886,21 +4008,28 @@ class MainWindow(QMainWindow):
 
     def _update_controls_state(self) -> None:
         """Enable/disable primary actions based on selection and state."""
-        busy = self._busy()
         state = self._iso_state()
+        drive_path = self._current_drive_path()
+        write_busy = (
+            self._destructive_control_busy()
+            or self._device_busy(drive_path)
+        )
+        read_busy = self._read_only_start_refusal(drive_path) is not None
         # B04: a compressed selection has a path long before it has a
         # flashable image — gate on the state, not on `path`.
         has_iso = state == "ready"
         has_drive = self._current_drive is not None
         # Flash enabled when not busy and iso + drive selected
         try:
-            self._flash_btn.setEnabled((not busy) and has_iso and has_drive)
+            self._flash_btn.setEnabled(
+                (not write_busy) and has_iso and has_drive
+            )
             # C2: "decompressing" is busy too (the zone's own worker is
             # running), so the decompression reason must be reported before
             # the generic busy text or this constant is unreachable.
             if state == "decompressing":
                 tip = _MSG_DECOMPRESSING
-            elif busy:
+            elif write_busy:
                 tip = _MSG_BUSY
             elif state == "failed":
                 tip = _MSG_ARCHIVE_FAILED
@@ -3915,9 +4044,9 @@ class MainWindow(QMainWindow):
             pass
         # Wipe enabled when a drive is selected and not busy
         try:
-            self._wipe_btn.setEnabled((not busy) and has_drive)
+            self._wipe_btn.setEnabled((not write_busy) and has_drive)
             # W7: the wipe-method split button follows the same rule.
-            self._wipe_menu_btn.setEnabled((not busy) and has_drive)
+            self._wipe_menu_btn.setEnabled((not write_busy) and has_drive)
         except Exception:
             pass
         # Verify page start button: disabled while busy or with no drive.
@@ -3925,7 +4054,7 @@ class MainWindow(QMainWindow):
         try:
             if hasattr(self, "_verify_start_btn"):
                 self._verify_start_btn.setEnabled(
-                    (not busy)
+                    (not read_busy)
                     and has_drive
                     and self._verify_ready()
                 )
@@ -3997,6 +4126,7 @@ class MainWindow(QMainWindow):
         if self._clone_worker is not None:
             self._clone_worker.cancel()
         self._updates.cancel()
+        self._operations.cancel_all()
         self._cancel_btn.setEnabled(False)
         if self._writing:
             # Acknowledge the request: the worker stops at its next
@@ -4153,7 +4283,7 @@ class MainWindow(QMainWindow):
         if self._iso_state() == "decompressing":
             self._progress.set_error(_MSG_DECOMPRESSING)
             return
-        if self._busy():
+        if self._destructive_start_refusal(self._current_drive_path()) is not None:
             self._refuse_busy()
             return
         if self._refuse_if_system_disk(self._current_drive):
@@ -4285,6 +4415,20 @@ class MainWindow(QMainWindow):
 
         Also used to retry a flash after a failed verification.
         """
+        # A queue/fleet pass already owns the destructive slot for every
+        # item it writes; a direct flash registers its own.
+        if (
+            self._destructive_slot_active() not in ("queue", "fleet")
+            and self._begin_operation(
+                "write",
+                OperationKind.WRITE,
+                device=drive_path,
+                label="Flash image",
+            )
+            is None
+        ):
+            self._progress.set_warning(_MSG_BUSY)
+            return
         # U12: the manifest needs the image digest and the cache can miss
         # (queue/fleet items were never dropped through the hash zone)
         # Hashing a multi-GB image here froze the GUI — do it on a worker
@@ -4516,6 +4660,7 @@ class MainWindow(QMainWindow):
 
     def _reset_after_hash(self) -> None:
         """U12: return to idle after a hash that never became a write."""
+        self._finish_operation("write")
         self._writing = False
         self._poller.resume()
         self._set_controls_enabled(True)
@@ -4724,6 +4869,17 @@ class MainWindow(QMainWindow):
                 None,
             )
             return
+        if (
+            self._begin_operation(
+                "post_write_verify",
+                OperationKind.VERIFY,
+                device=drive_path,
+                label="Verify drive",
+            )
+            is None
+        ):
+            self._finish_flash(False, _MSG_BUSY, None)
+            return
         verifier = VerifyWorker(drive_path, digest, iso_size)
         self._verifier = verifier
         verifier.progress.connect(self._on_verify_progress)
@@ -4753,6 +4909,7 @@ class MainWindow(QMainWindow):
             self._retire(worker)
             return
         self._verifier = None
+        self._finish_operation("post_write_verify")
         self._retire(worker)
         if message == "cancelled":
             # The write (if any) already completed; this only cancels the
@@ -4769,7 +4926,7 @@ class MainWindow(QMainWindow):
             self._finish_flash(False, message or "Verification failed", None)
 
     def _on_wipe_clicked(self, method: str = "zero") -> None:
-        if self._busy():
+        if self._destructive_start_refusal(self._current_drive_path()) is not None:
             self._refuse_busy()
             return
         if self._refuse_if_system_disk(self._current_drive):
@@ -4820,6 +4977,17 @@ class MainWindow(QMainWindow):
         letters = current.get("letters") or (
             [current["letter"]] if current.get("letter") else []
         )
+        if (
+            self._begin_operation(
+                "wipe",
+                OperationKind.WIPE,
+                device=drive_path,
+                label="Wipe drive",
+            )
+            is None
+        ):
+            self._progress.set_warning(_MSG_BUSY)
+            return
         self._progress.reset()
         self._done_bar.setVisible(False)
         self._set_controls_enabled(False)
@@ -4866,10 +5034,12 @@ class MainWindow(QMainWindow):
     def _on_wipe_finished(self, ok: bool, message: str) -> None:
         worker = self._wipe_worker
         self._wipe_worker = None
+        self._finish_operation("wipe")
         if worker is not None:
             self._retire(worker)
         self._writing = False
-        self._poller.resume()
+        if not self._write_in_progress():
+            self._poller.resume()
         self._set_controls_enabled(True)
         self._cancel_btn.setEnabled(False)
         self._set_taskbar_progress(None, error=not ok)
@@ -5013,7 +5183,7 @@ class MainWindow(QMainWindow):
             self._update_queue_badge()
 
     def _on_queue_add_clicked(self) -> None:
-        if self._busy():
+        if self._write_in_progress():
             self._refuse_busy()
             return
         paths, _ = QFileDialog.getOpenFileNames(
@@ -5043,7 +5213,7 @@ class MainWindow(QMainWindow):
         self._persist_queue()
 
     def _on_queue_remove_clicked(self) -> None:
-        if self._busy():
+        if self._write_in_progress():
             self._refuse_busy()
             return
         for item in self._queue_list.selectedItems():
@@ -5052,7 +5222,7 @@ class MainWindow(QMainWindow):
         self._persist_queue()
 
     def _on_queue_clear_clicked(self) -> None:
-        if self._busy():
+        if self._write_in_progress():
             self._refuse_busy()
             return
         self._queue_list.clear()
@@ -5163,7 +5333,7 @@ class MainWindow(QMainWindow):
             item.setText(f"{state}{sep}{item.text().rsplit(sep, 1)[-1]}")
 
     def _on_flash_queue_clicked(self) -> None:
-        if self._busy():
+        if self._destructive_start_refusal(self._current_drive_path()) is not None:
             self._refuse_busy()
             return
         images = self._queue_images()
@@ -5201,6 +5371,21 @@ class MainWindow(QMainWindow):
         for image in images:
             if self._refuse_if_source_on_target(image, current):
                 return
+        drive_path = self._drive_path_for(current)
+        if not drive_path:
+            self._progress.set_error("Drive path unavailable")
+            return
+        if (
+            self._begin_operation(
+                "queue",
+                OperationKind.WRITE,
+                device=drive_path,
+                label="Queue write",
+            )
+            is None
+        ):
+            self._progress.set_warning(_MSG_BUSY)
+            return
         # Queue writes are still flash writes: the confirmation above already
         # names the drive and image count. Keep the typed challenge for
         # wipe/clone instead of charging it on every routine flash.
@@ -5521,10 +5706,13 @@ class MainWindow(QMainWindow):
             self._disarm_fleet("Fleet mode stopped")
             return
         if not self._queue_active:
+            self._finish_operation("queue")
             return
         self._queue_active = False
+        self._finish_operation("queue")
         self._writing = False
-        self._poller.resume()
+        if not self._write_in_progress():
+            self._poller.resume()
         self._set_controls_enabled(True)
         self._cancel_btn.setEnabled(False)
         self._set_taskbar_progress(None)
@@ -5610,8 +5798,10 @@ class MainWindow(QMainWindow):
             self._disarm_fleet(reason)
             return
         self._queue_active = False
+        self._finish_operation("queue")
         self._writing = False
-        self._poller.resume()
+        if not self._write_in_progress():
+            self._poller.resume()
         self._set_controls_enabled(True)
         self._cancel_btn.setEnabled(False)
         self._progress.set_error(self._friendly_error(reason or "Queue failed"))
@@ -5640,6 +5830,9 @@ class MainWindow(QMainWindow):
                 self._start_queue_item(self._queue_index)
             else:
                 self._queue_active = False
+                self._finish_operation("queue")
+                if not self._write_in_progress():
+                    self._poller.resume()
                 self._completion(
                     self,
                     kind="success",
@@ -5656,6 +5849,9 @@ class MainWindow(QMainWindow):
         else:
             self._mark_queue_item(index, "failed")
             self._queue_active = False
+            self._finish_operation("queue")
+            if not self._write_in_progress():
+                self._poller.resume()
             self._progress.set_error(
                 self._friendly_error(
                     "The queue stopped at image "
@@ -5705,7 +5901,7 @@ class MainWindow(QMainWindow):
                 message="Add images to the queue first.",
             )
             return
-        if self._busy():
+        if self._destructive_control_busy():
             # The toggle has already flipped itself back off by now, so
             # without a notice the click looks like it never happened.
             self._refuse_busy()
@@ -5742,6 +5938,7 @@ class MainWindow(QMainWindow):
         self._fleet_tick()
 
     def _disarm_fleet(self, reason: str | None = None) -> None:
+        self._finish_operation("fleet")
         if self._fleet is None and not self._fleet_busy:
             return
         self._fleet = None
@@ -5792,6 +5989,17 @@ class MainWindow(QMainWindow):
             if self._refuse_if_source_on_target(image, drive):
                 self._disarm_fleet("the image is stored on the target drive")
                 return
+        if (
+            self._begin_operation(
+                "fleet",
+                OperationKind.WRITE,
+                device=self._drive_path_for(drive),
+                label="Fleet write",
+            )
+            is None
+        ):
+            self._disarm_fleet(_MSG_BUSY)
+            return
         self._fleet_drive = drive
         self._fleet_image_index = 0
         self._fleet_busy = True
@@ -5805,6 +6013,7 @@ class MainWindow(QMainWindow):
         if session is None or not self._fleet_busy:
             return
         self._fleet_busy = False
+        self._finish_operation("fleet")
         drive = self._fleet_drive
         if not succeeded:
             # C03: record the failure so the session reports it instead of
@@ -5831,6 +6040,17 @@ class MainWindow(QMainWindow):
         self._fleet_image_index += 1
         if self._fleet_image_index < len(session.images):
             self._fleet_busy = True
+            if (
+                self._begin_operation(
+                    "fleet",
+                    OperationKind.WRITE,
+                    device=self._drive_path_for(drive),
+                    label="Fleet write",
+                )
+                is None
+            ):
+                self._disarm_fleet(_MSG_BUSY)
+                return
             name = drive.get("model") or drive.get("name") or "the drive"
             self._fleet_update_banner(f"Writing to {name}\u2026")
             self._start_queue_item(self._fleet_image_index, drive)
@@ -5895,7 +6115,7 @@ class MainWindow(QMainWindow):
         self._progress.set_phase(phase)
 
     def _on_backup_clicked(self) -> None:
-        if self._busy():
+        if self._destructive_start_refusal(self._current_drive_path()) is not None:
             self._refuse_busy()
             return
         drive = self._current_drive
@@ -5935,6 +6155,17 @@ class MainWindow(QMainWindow):
         )
         if not out_path:
             return
+        if (
+            self._begin_operation(
+                "backup",
+                OperationKind.BACKUP,
+                device=current.get("physical_path"),
+                label="Back up drive",
+            )
+            is None
+        ):
+            self._progress.set_warning(_MSG_BUSY)
+            return
         self._backup_digest = ""
         worker = BackupWorker(
             drive_path,
@@ -5950,7 +6181,7 @@ class MainWindow(QMainWindow):
         self._start_drive_operation(worker)
 
     def _on_clone_clicked(self) -> None:
-        if self._busy():
+        if self._destructive_start_refusal(self._current_drive_path()) is not None:
             self._refuse_busy()
             return
         source = self._current_drive
@@ -6037,6 +6268,20 @@ class MainWindow(QMainWindow):
         if not self._require_typed_confirmation(fresh_target, None):
             self._progress.set_error(_MSG_CONFIRM_FAILED)
             return
+        if self._device_busy(fresh_target.get("physical_path")):
+            self._progress.set_error(_MSG_BUSY)
+            return
+        if (
+            self._begin_operation(
+                "clone",
+                OperationKind.CLONE,
+                device=fresh_target.get("physical_path"),
+                label="Clone drive",
+            )
+            is None
+        ):
+            self._progress.set_warning(_MSG_BUSY)
+            return
         worker = CloneWorker(
             current_source["physical_path"],
             fresh_target["physical_path"],
@@ -6050,17 +6295,19 @@ class MainWindow(QMainWindow):
         self._start_drive_operation(worker)
 
     def _on_drive_operation_finished(self, ok: bool, message: str) -> None:
+        is_backup = bool(self._backup_out)
+        self._finish_operation("backup" if is_backup else "clone")
         worker = self._backup_worker or self._clone_worker
         self._backup_worker = None
         self._clone_worker = None
         if worker is not None:
             self._retire(worker)
         self._writing = False
-        self._poller.resume()
+        if not self._write_in_progress():
+            self._poller.resume()
         self._set_controls_enabled(True)
         self._cancel_btn.setEnabled(False)
         self._set_taskbar_progress(None, error=not ok)
-        is_backup = bool(self._backup_out)
         backup_out = self._backup_out
         if ok:
             self._progress.set_done()
@@ -6418,8 +6665,10 @@ class MainWindow(QMainWindow):
         skipped_verify: bool = False,
         skipped_note: str | None = None,
     ) -> None:
+        self._finish_operation("write")
         self._writing = False
-        self._poller.resume()
+        if not self._write_in_progress():
+            self._poller.resume()
         self._verify_hint.setVisible(False)
         self._set_controls_enabled(True)
         self._cancel_btn.setEnabled(False)

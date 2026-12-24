@@ -38,6 +38,7 @@ from core.updates import (
 )
 from core.version import APP_VERSION
 from ui import dialogs
+from ui.operations import OperationKind, OperationRegistry
 
 
 def _worker_running(worker: Any) -> bool:
@@ -66,6 +67,7 @@ class UpdateController(QObject):
         is_busy: Callable[[], bool],
         friendly_error: Callable[[str], str],
         app_version: str = APP_VERSION,
+        operations: OperationRegistry | None = None,
     ) -> None:
         super().__init__(parent)
         self._parent = cast(QWidget, parent)
@@ -77,6 +79,8 @@ class UpdateController(QObject):
         self._is_busy = is_busy
         self._friendly_error = friendly_error
         self._app_version = app_version
+        self._operations = operations
+        self._op_slots: dict[str, int] = {}
         self._checker: Any | None = None
         self._manifest_fetcher: Any | None = None
         self._downloader: Any | None = None
@@ -114,6 +118,31 @@ class UpdateController(QObject):
         self._checker = None
         self._manifest_fetcher = None
         self._downloader = None
+        for slot in list(self._op_slots):
+            self._finish_operation(slot)
+
+    def _begin_operation(
+        self, slot: str, kind: OperationKind, label: str
+    ) -> None:
+        if self._operations is None or slot in self._op_slots:
+            return
+        op, _reason = self._operations.try_start(
+            kind, owner=f"update:{slot}", label=label
+        )
+        if op is None:
+            return
+        self._operations.mark_running(op.op_id)
+        self._op_slots[slot] = op.op_id
+
+    def _finish_operation(self, slot: str) -> None:
+        op_id = self._op_slots.pop(slot, None)
+        if self._operations is not None and op_id is not None:
+            self._operations.finish(op_id)
+
+    def _cancel_operation(self, slot: str) -> None:
+        op_id = self._op_slots.get(slot)
+        if self._operations is not None and op_id is not None:
+            self._operations.request_cancel(op_id)
 
     # -- public operations ----------------------------------------------
 
@@ -135,6 +164,7 @@ class UpdateController(QObject):
         self._check_is_auto = not manual
         worker = UpdateCheckWorker()
         self._checker = worker
+        self._begin_operation("check", OperationKind.UPDATE_CHECK, "Update check")
         worker.finished_check.connect(
             lambda ok, msg, rel, w=worker: self._on_check_done(
                 ok, msg, rel, w
@@ -145,6 +175,7 @@ class UpdateController(QObject):
     def cancel(self) -> None:
         """Cancel an in-flight download (the cancel button's action)."""
         if self._downloader is not None:
+            self._cancel_operation("download")
             self._downloader.cancel()
 
     def start_download(
@@ -160,6 +191,9 @@ class UpdateController(QObject):
         self._pending_dest = dest
         worker = ManifestFetchWorker(release, self._app_version)
         self._manifest_fetcher = worker
+        self._begin_operation(
+            "download", OperationKind.UPDATE_DOWNLOAD, "Update download"
+        )
         worker.finished_manifest.connect(self._on_manifest_fetched)
         worker.start()
 
@@ -180,6 +214,7 @@ class UpdateController(QObject):
             self._retire(worker)
         was_auto = self._check_is_auto
         self._checker = None
+        self._finish_operation("check")
         if not ok:
             if was_auto:
                 return
@@ -280,6 +315,7 @@ class UpdateController(QObject):
         if fetcher is not None:
             self._retire(fetcher)
         if not ok or not isinstance(manifest, UpdateManifest):
+            self._finish_operation("download")
             self._completion(
                 self._parent,
                 kind="error",
@@ -337,6 +373,7 @@ class UpdateController(QObject):
         if worker is not None:
             self._retire(worker)
         self._downloader = None
+        self._finish_operation("download")
         self._set_cancel_enabled(False)
         self._set_taskbar_progress(None)
         if not ok:
