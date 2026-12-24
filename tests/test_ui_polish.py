@@ -227,12 +227,12 @@ def test_nav_page_mapping_is_one_shared_table(qapp, tmp_path):
     from ui.window import _NAV_PAGE, _NAV_TITLES
 
     assert _NAV_PAGE == {0: 0, 1: 2, 2: 1, 3: 3}
-    assert _NAV_TITLES[1] == "Verify a drive"
+    assert _NAV_TITLES[1] == "Check a drive"
     w = _make_window(qapp, tmp_path)
     try:
         w._on_nav_clicked(1)
         assert w._pages.currentIndex() == 2
-        assert w._topbar_title.text() == "Verify a drive"
+        assert w._topbar_title.text() == "Check a drive"
         w._on_nav_clicked(3)
         assert w._pages.currentIndex() == 3
         assert w._topbar_title.text() == "Settings"

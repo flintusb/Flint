@@ -246,13 +246,15 @@ Flash screen. It adds:
 <details>
 <summary><strong>Back up, clone & wipe</strong></summary>
 
-- **Back up** (drive picker → "Backup this drive to an image…") streams a USB
-  drive into a `.img` file, locking the drive's volumes while reading. The
-  backup's SHA-256 is shown in the completion report.
-- **Clone** (drive picker → "Clone this drive to another…") copies a drive
-  onto a second drive byte-for-byte. The target must be at least as large as
-  the source, must be a different drive, and requires typing the target's
-  serial.
+- **Back up** ("Back up this drive" under the target drive, or the drive
+  picker) streams a USB drive into a `.img` file, locking the drive's volumes
+  while reading. The backup's SHA-256 is shown in the completion report.
+- **Restore** a backup by selecting the `.img` and flashing it back onto a
+  drive with **Flash drive** (or `flint flash` on the CLI).
+- **Clone** ("Clone to another drive" under the target drive, or the drive
+  picker) copies a drive onto a second drive byte-for-byte. The target must be
+  at least as large as the source, must be a different drive, and requires
+  typing the target's serial.
 - **Wipe** methods (the ▾ menu next to "Wipe drive"):
   - **Zero fill (fast)** — single pass of zeros
   - **Random data (NIST SP 800-88 clear)** — single pass of random data

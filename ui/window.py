@@ -83,7 +83,6 @@ from core.history import (
 )
 from core.identity import DriveIdentity, matches_drive
 from core.log import apply_log_level
-from core.paths import APP_DIR
 from core.preflight import (
     drive_capacity,
     fat32_preflight,
@@ -185,7 +184,7 @@ def _clean_queue_path(text: str) -> str:
 _NAV_PAGE = {0: 0, 1: 2, 2: 1, 3: 3}
 _NAV_TITLES = {
     0: "Write bootable USB",
-    1: "Verify a drive",
+    1: "Check a drive",
     2: "Flash history",
     3: "Settings",
 }
@@ -443,6 +442,8 @@ class MainWindow(QMainWindow):
             self._chip,
             self._target_card,
             self._target_change,
+            self._backup_btn,
+            self._clone_btn,
             # U01: fleet Stop stays out of _controls so it survives
             # _set_controls_enabled(False) during a write.
         ]
@@ -861,7 +862,7 @@ class MainWindow(QMainWindow):
 
         nav_items = [
             ("Write", True),
-            ("Verify", False),
+            ("Check", False),
             ("History", False),
             ("Settings", False),
         ]
@@ -1633,6 +1634,10 @@ class MainWindow(QMainWindow):
         reference_action = menu.addAction("UI reference")
         assert reference_action is not None
         reference_action.triggered.connect(self._show_reference)
+        cli_action = menu.addAction("Command line\u2026")
+        assert cli_action is not None
+        cli_action.setToolTip("Show the flint command-line overview")
+        cli_action.triggered.connect(self._show_cli_overview)
         menu.addSeparator()
         update_action = menu.addAction("Check for updates\u2026")
         assert update_action is not None
@@ -1658,6 +1663,20 @@ class MainWindow(QMainWindow):
             )
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def _show_cli_overview(self) -> None:
+        """U: surface the CLI in the GUI (same operations, scriptable)."""
+        from core.cli import command_overview
+
+        dialogs.inform(
+            self,
+            kind="info",
+            title="Flint command line",
+            message=(
+                "Every operation is also available from the terminal.\n\n"
+                + command_overview()
+            ),
+        )
 
     def _show_dots_menu(self) -> None:
         # U10: the menu is navigation, not a resumable side path — it used
@@ -2085,7 +2104,7 @@ class MainWindow(QMainWindow):
         col.setContentsMargins(24, 20, 24, 20)
         col.setSpacing(14)
 
-        col.addWidget(self._build_section_label("Verify a drive"))
+        col.addWidget(self._build_section_label("Check a drive"))
 
         hint = QLabel(
             "Rereads the selected drive and compares it against the "
@@ -3234,13 +3253,45 @@ class MainWindow(QMainWindow):
         self._target_admin_btn.setVisible(False)
         target_row.addWidget(self._target_admin_btn)
 
+        col.addWidget(self._target_card)
+
+        # Visible drive actions: backup and clone used to live only inside
+        # the drive-picker menu, so users had to click an unrelated control
+        # to discover them.
+        drive_actions = QHBoxLayout()
+        drive_actions.setSpacing(8)
+        self._backup_btn = QPushButton("Back up this drive")
+        self._backup_btn.setObjectName("ghost")
+        self._backup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._backup_btn.setToolTip(
+            "Read the selected drive into an image file "
+            "(nothing on the drive is changed)"
+        )
+        self._backup_btn.clicked.connect(self._on_backup_clicked)
+        self._clone_btn = QPushButton("Clone to another drive")
+        self._clone_btn.setObjectName("ghost")
+        self._clone_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clone_btn.setToolTip(
+            "Copy the selected drive onto another drive "
+            "(erases the target drive)"
+        )
+        self._clone_btn.clicked.connect(self._on_clone_clicked)
+        drive_actions.addWidget(self._backup_btn)
+        drive_actions.addWidget(self._clone_btn)
+        drive_actions.addStretch()
+        col.addLayout(drive_actions)
+
         col.addWidget(self._build_expert_options())
 
         col.addWidget(self._build_verify_options())
 
-        self._queue_toggle_btn = QPushButton("Flash queue \u25be")
+        self._queue_toggle_btn = QPushButton("Flash queue & fleet \u25be")
         self._queue_toggle_btn.setObjectName("ghost")
         self._queue_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._queue_toggle_btn.setToolTip(
+            "Flash several images to one drive, or turn on Fleet mode "
+            "to write every drive you plug in"
+        )
         self._queue_toggle_btn.clicked.connect(self._toggle_queue)
         col.addWidget(self._queue_toggle_btn)
 
@@ -3609,7 +3660,7 @@ class MainWindow(QMainWindow):
         col.setContentsMargins(14, 12, 14, 12)
         col.setSpacing(8)
 
-        title = QLabel("VERIFY OPTIONS")
+        title = QLabel("WRITE-CHECK OPTIONS")
         title.setObjectName("capLabel")
         title.setProperty("colorRole", "muted")
         col.addWidget(title)
@@ -4049,6 +4100,12 @@ class MainWindow(QMainWindow):
             self._wipe_menu_btn.setEnabled((not write_busy) and has_drive)
         except Exception:
             pass
+        # Backup and clone need a selected drive and cannot overlap a write.
+        try:
+            self._backup_btn.setEnabled((not write_busy) and has_drive)
+            self._clone_btn.setEnabled((not write_busy) and has_drive)
+        except Exception:
+            pass
         # Verify page start button: disabled while busy or with no drive.
         # U07: also requires an image (pasted digest or a hashed selection)
         try:
@@ -4477,7 +4534,7 @@ class MainWindow(QMainWindow):
                 }
                 manifest_path: Path | None = None
                 manifest: jobs.JobManifest | None = None
-                jobs_dir = APP_DIR / "jobs"
+                jobs_dir = paths.APP_DIR / "jobs"
                 if jobs_dir.is_dir():
                     for candidate_path in jobs_dir.glob("*.json"):
                         try:
@@ -4512,7 +4569,9 @@ class MainWindow(QMainWindow):
                         options=options,
                         state="writing",
                     )
-                    manifest_path = APP_DIR / "jobs" / f"{manifest.job_id}.json"
+                    manifest_path = (
+                        paths.APP_DIR / "jobs" / f"{manifest.job_id}.json"
+                    )
                 manifest.state = "writing"
                 manifest.error = None
                 assert manifest_path is not None
@@ -5235,14 +5294,18 @@ class MainWindow(QMainWindow):
         arrow = "\u25b4" if visible else "\u25be"
         count = self._queue_list.count()
         count_str = f" ({count})" if count else ""
-        self._queue_toggle_btn.setText(f"Flash queue {arrow}{count_str}")
+        self._queue_toggle_btn.setText(
+            f"Flash queue & fleet {arrow}{count_str}"
+        )
 
     def _update_queue_badge(self) -> None:
         count = self._queue_list.count()
         visible = self._queue_block.isVisible()
         arrow = "\u25b4" if visible else "\u25be"
         count_str = f" ({count})" if count else ""
-        self._queue_toggle_btn.setText(f"Flash queue {arrow}{count_str}")
+        self._queue_toggle_btn.setText(
+            f"Flash queue & fleet {arrow}{count_str}"
+        )
 
     def _recent_paths(self) -> list[str]:
         raw = settings.get("recent_images") or []
@@ -5273,7 +5336,7 @@ class MainWindow(QMainWindow):
     def _scan_unfinished_jobs(self) -> list[tuple[Path, Any]]:
         """U09(b): surface write manifests a previous session never finished."""
         found: list[tuple[Path, Any]] = []
-        jobs_dir = APP_DIR / "jobs"
+        jobs_dir = paths.APP_DIR / "jobs"
         if jobs_dir.is_dir():
             for manifest_path in sorted(jobs_dir.glob("*.json")):
                 try:
@@ -6411,8 +6474,9 @@ class MainWindow(QMainWindow):
                 message=(
                     f"{name} ({size}) was read into "
                     f"{os.path.basename(backup_out)}\n\n"
-                    "Flash the image to another drive whenever you need "
-                    "a copy."
+                    "To restore, flash this backup image back onto a "
+                    "drive with Flash drive \u2014 the same way you write "
+                    "any image."
                 ),
                 buttons=[("Close", "primary", "close")],
             )
@@ -6676,6 +6740,9 @@ class MainWindow(QMainWindow):
         self._set_taskbar_progress(None, error=not succeeded)
         self._writer = None
         self._update_controls_state()
+        # A cancelled/failed write leaves a resumable manifest behind; refresh
+        # the "unfinished writes" banner instead of waiting for a restart.
+        self._scan_unfinished_jobs()
 
         target = self._active_write_drive or self._current_drive
         # W4: the image that was actually written - never the drop zone's

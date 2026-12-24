@@ -136,7 +136,7 @@ def test_fleet_manifest_hash_runs_off_the_gui_thread(
     w = _make_window(qapp, tmp_path)
     _FakeWriter.instances.clear()
     monkeypatch.setattr(window_mod, "UsbWriter", _FakeWriter)
-    monkeypatch.setattr(window_mod, "APP_DIR", tmp_path / "app")
+    monkeypatch.setattr(window_mod.paths, "APP_DIR", tmp_path / "app")
     data = os.urandom(64 * 1024)
     image = tmp_path / "os.img"
     image.write_bytes(data)

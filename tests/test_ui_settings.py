@@ -78,6 +78,7 @@ def test_dots_menu_entries(qapp, tmp_path):
         assert texts == [
             "Settings",
             "UI reference",
+            "Command line\u2026",
             "",
             "Check for updates\u2026",
         ]

@@ -146,7 +146,7 @@ def test_unfinished_write_banner_feeds_the_queue(
     (app_dir / "jobs").mkdir(parents=True)
     image = _write(tmp_path, "os.img")
     _save_manifest(app_dir, image)
-    monkeypatch.setattr(window_mod, "APP_DIR", app_dir)
+    monkeypatch.setattr(window_mod.paths, "APP_DIR", app_dir)
     w = _make_window(qapp, tmp_path)
     try:
         # The scan runs during startup wiring.
@@ -165,6 +165,35 @@ def test_unfinished_write_banner_feeds_the_queue(
         w._shutdown()
 
 
+def test_banner_refreshes_after_a_cancelled_write(
+    qapp, tmp_path, monkeypatch
+):
+    from ui import window as window_mod
+
+    app_dir = tmp_path / "app"
+    (app_dir / "jobs").mkdir(parents=True)
+    image = _write(tmp_path, "os.img")
+    monkeypatch.setattr(window_mod.paths, "APP_DIR", app_dir)
+    w = _make_window(qapp, tmp_path)
+    try:
+        assert w._resume_banner.isHidden()
+        # The writer saves the manifest as resumable when cancelled.
+        _save_manifest(app_dir, image)
+        w._finish_flash(False, "cancelled", None)
+        assert not w._resume_banner.isHidden()
+        assert "1 unfinished write" in w._resume_label.text()
+
+        # Once a later write succeeds and clears its manifest, the stale
+        # banner goes away without a restart.
+        for manifest_path in (app_dir / "jobs").glob("*.json"):
+            manifest_path.unlink()
+        _save_manifest(app_dir, image, state="written")
+        w._finish_flash(True, "", None)
+        assert w._resume_banner.isHidden()
+    finally:
+        w._shutdown()
+
+
 def test_banner_ignores_manifests_whose_image_changed(
     qapp, tmp_path, monkeypatch
 ):
@@ -176,7 +205,7 @@ def test_banner_ignores_manifests_whose_image_changed(
     _save_manifest(
         app_dir, image, source_size=(tmp_path / "os.img").stat().st_size + 1
     )
-    monkeypatch.setattr(window_mod, "APP_DIR", app_dir)
+    monkeypatch.setattr(window_mod.paths, "APP_DIR", app_dir)
     w = _make_window(qapp, tmp_path)
     try:
         assert w._resume_banner.isHidden()

@@ -645,9 +645,16 @@ _OVERVIEW_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def _usage() -> str:
-    """Render the command overview shown for a bare ``flint`` and for help."""
+def _usage(*, plain: bool = False) -> str:
+    """Render the command overview shown for a bare ``flint`` and for help.
+
+    ``plain`` omits ANSI colour, for callers such as the GUI dialog that
+    show the text outside a terminal.
+    """
     from core.version import APP_VERSION
+
+    def heading(text: str) -> str:
+        return text if plain else _colorize("90", text)
 
     width = max(len(name) for name in _COMMAND_SUMMARY) + 2
     lines = [
@@ -658,7 +665,7 @@ def _usage() -> str:
         "",
     ]
     for title, names in _OVERVIEW_GROUPS:
-        lines.append(_colorize("90", title))
+        lines.append(heading(title))
         for name in names:
             lines.append(f"  {name:<{width}}  {_COMMAND_SUMMARY[name]}")
         lines.append("")
@@ -668,7 +675,7 @@ def _usage() -> str:
         ("flint launch", "Open the desktop app"),
     )
     hint_width = max(len(cmd) for cmd, _ in hints) + 2
-    lines.append(_colorize("90", "Get started"))
+    lines.append(heading("Get started"))
     for cmd, hint in hints:
         lines.append(f"  {cmd:<{hint_width}}  {hint}")
     lines.extend(
@@ -681,6 +688,11 @@ def _usage() -> str:
         ]
     )
     return "\n".join(lines)
+
+
+def command_overview() -> str:
+    """Plain-text command overview for callers without a terminal (GUI)."""
+    return _usage(plain=True)
 
 
 def _command_help(name: str) -> str:
