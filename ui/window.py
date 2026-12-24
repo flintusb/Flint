@@ -75,8 +75,11 @@ from core.history import (
     clear_history,
     export_history,
     flash_report,
+    history_segment_index,
     import_history,
+    load_active_history,
     load_history,
+    load_history_segment,
 )
 from core.identity import DriveIdentity, matches_drive
 from core.log import apply_log_level
@@ -1778,6 +1781,20 @@ class MainWindow(QMainWindow):
 
         col.addWidget(self._build_section_label("Flash history"))
 
+        # Only the active segment is loaded initially; archived segments are
+        # paged in on demand through the "Load older" button.  The filter
+        # narrows whatever is currently loaded without touching disk.
+        self._history_filter = QLineEdit()
+        self._history_filter.setObjectName("historyFilter")
+        self._history_filter.setPlaceholderText(
+            "Filter history by image, drive, outcome\u2026"
+        )
+        self._history_filter.setClearButtonEnabled(True)
+        self._history_filter.textChanged.connect(
+            self._on_history_filter_changed
+        )
+        col.addWidget(self._history_filter)
+
         self._history_list = QListWidget()
         self._history_list.setObjectName("historyList")
         self._history_list.itemActivated.connect(
@@ -1795,6 +1812,20 @@ class MainWindow(QMainWindow):
         )
         self._history_empty.setVisible(False)
         col.addWidget(self._history_empty, 1)
+
+        self._history_more_btn = QPushButton("Load older")
+        self._history_more_btn.setObjectName("ghost")
+        self._history_more_btn.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self._history_more_btn.clicked.connect(self._on_history_load_older)
+        self._history_more_btn.setVisible(False)
+        col.addWidget(
+            self._history_more_btn, 0, Qt.AlignmentFlag.AlignLeft
+        )
+
+        self._history_entries: list[dict[str, Any]] = []
+        self._history_older_segments: list[dict[str, Any]] = []
 
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
@@ -2173,13 +2204,48 @@ class MainWindow(QMainWindow):
         self._bottombar.setVisible(page == 0)
         self._fixed_strip.setVisible(page == 0)
 
-    def _reload_history(self) -> None:
+    @staticmethod
+    def _history_matches_filter(
+        entry: dict[str, Any], query: str
+    ) -> bool:
+        if not query:
+            return True
+        fields = (
+            "timestamp",
+            "operation",
+            "iso",
+            "drive",
+            "drive_serial",
+            "physical_path",
+            "bootable",
+            "boot_status",
+            "wipe_verified",
+        )
+        parts = [str(entry.get(field, "") or "") for field in fields]
+        parts.append("verified" if entry.get("verified") else "unverified")
+        parts.append("complete" if entry.get("success") else "failed")
+        return query in " ".join(parts).lower()
+
+    def _render_history(self) -> None:
         self._history_list.clear()
-        entries = load_history()
-        has_entries = bool(entries)
-        self._history_list.setVisible(has_entries)
-        self._history_empty.setVisible(not has_entries)
-        for entry in reversed(entries):
+        query = self._history_filter.text().strip().lower()
+        visible = [
+            entry
+            for entry in self._history_entries
+            if self._history_matches_filter(entry, query)
+        ]
+        has_entries = bool(self._history_entries)
+        has_visible = bool(visible)
+        if not has_entries:
+            empty_text = "No flashes yet \u2014 write your first USB drive"
+        elif not has_visible:
+            empty_text = f"No history entries match \u201c{query}\u201d"
+        else:
+            empty_text = ""
+        self._history_empty.setText(empty_text)
+        self._history_list.setVisible(has_visible)
+        self._history_empty.setVisible(not has_visible)
+        for entry in reversed(visible):
             marker = "\u2713\ufe0e" if entry.get("success") else "\u2715"
             item = QListWidgetItem(
                 f"{marker}  {entry.get('iso', '?')}  \u2192  "
@@ -2203,6 +2269,44 @@ class MainWindow(QMainWindow):
                 f"Outcome: {outcome}"
             )
             self._history_list.addItem(item)
+        older_count = sum(
+            int(segment.get("count", 0) or 0)
+            for segment in self._history_older_segments
+        )
+        self._history_more_btn.setVisible(bool(self._history_older_segments))
+        self._history_more_btn.setText(f"Load older ({older_count})")
+
+    def _on_history_filter_changed(self, _text: str) -> None:
+        self._render_history()
+
+    def _on_history_load_older(self) -> None:
+        if not self._history_older_segments:
+            return
+        segment = self._history_older_segments.pop(0)
+        records = load_history_segment(str(segment.get("segment_id", "")))
+        if records is None:
+            self._render_history()
+            dialogs.inform(
+                self,
+                kind="error",
+                title="History",
+                message="Could not read that archived history segment.",
+            )
+            return
+        self._history_entries = [*records, *self._history_entries]
+        self._render_history()
+
+    def _reload_history(self) -> None:
+        # Load only the active segment first; older segments stay on disk
+        # until the user asks for them.
+        self._history_entries = load_active_history()
+        self._history_older_segments = list(
+            reversed(history_segment_index())
+        )
+        self._history_filter.blockSignals(True)
+        self._history_filter.clear()
+        self._history_filter.blockSignals(False)
+        self._render_history()
 
     def _on_history_activated(self, item: QListWidgetItem) -> None:
         entry = item.data(Qt.ItemDataRole.UserRole)
