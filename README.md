@@ -18,6 +18,8 @@ you can trust the result before you boot from it. It needs no installation
 until you confirm the exact target in the erase/write dialog. The same engine
 is available as a fully scriptable command line for power users and IT teams.
 
+Flint is an open-source Windows USB writer created and maintained by Gowtham G.K.
+
 ![Flint flashing an ISO to a USB drive](https://flintweb.vercel.app/assets/screenshot.png)
 
 *Flashing an ISO: the image is hashed up front, the target drive is confirmed
