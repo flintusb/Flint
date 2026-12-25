@@ -2,6 +2,7 @@
 
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -132,6 +133,23 @@ def _isolated_system_disk_cache(monkeypatch):
     from core import drives
 
     monkeypatch.setattr(drives, "_OTHER_SYSTEM_CACHE", None)
+
+
+@pytest.fixture(autouse=True)
+def _safe_test_source_mapping(request, monkeypatch):
+    """Keep ordinary tests off real source-volume disk mapping.
+
+    Tests that cover source-on-target policy patch ``disk_relation`` explicitly.
+    """
+    from core import drives
+
+    if Path(str(request.node.path)).name == "test_drives.py":
+        return
+    monkeypatch.setattr(
+        drives,
+        "disk_relation",
+        lambda image_path, target_path: drives.DiskRelation.DIFFERENT_DISK,
+    )
 
 
 @pytest.fixture(autouse=True)
