@@ -9,7 +9,7 @@ downloaded executable matches the digest and length in that manifest.
 Manifest (canonical JSON, UTF-8, sorted keys, no whitespace)::
 
     {"alg":"rsa-sha256","asset":"flint.exe","key_id":"...",
-     "length":43166170,"sha256":"<64 hex>","tag":"v2.1.10"}
+     "length":43166170,"sha256":"<64 hex>","tag":"vX.Y.Z"}
 
 Signature asset: base64 of an RSA PKCS#1 v1.5 SHA-256 signature over the
 canonical manifest bytes.

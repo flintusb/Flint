@@ -2,10 +2,9 @@
 
 Write disk images to USB drives on Windows 10/11, then verify that every byte was written correctly.
 
-**Current release: 2.1.10** — safer source-on-target checks, sector-padded
-verification, chained history archives, in-flight operation guards,
-discoverable backup/clone/restore/CLI actions, and hardened elevation relay
-files.
+**Current release: 2.1.11** — exact-capacity raw writes, safer USB eject,
+reliable cancellation cleanup, chained history archives, in-flight operation
+guards, and hardened elevation relay files.
 
 [![Release](https://img.shields.io/github/v/release/flintusb/Flint)](https://github.com/flintusb/Flint/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/flintusb/Flint/total)](https://github.com/flintusb/Flint/releases)

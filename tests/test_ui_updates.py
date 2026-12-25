@@ -160,7 +160,7 @@ def _make_controller(*, busy: bool = False):
         retire=lambda worker: calls["retired"].append(worker),
         is_busy=lambda: busy,
         friendly_error=lambda msg: f"friendly: {msg}",
-        app_version="2.1.10",
+        app_version="2.1.11",
     )
     return controller, calls
 
