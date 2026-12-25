@@ -320,7 +320,9 @@ class UsbWriter(QThread):
         self, handle: int, offset: int, tail: bytes
     ) -> int:
         """Close the unbuffered aligned handle, reopen the same device
-        buffered, validate identity again, and write only the real tail bytes.
+        buffered, validate identity again, and write the tail in a full
+        sector.  The sector is zero-padded only inside the 4096-byte
+        sector and is never written past the exact raw capacity.
         """
         kernel32().CloseHandle(handle)
         tail_handle = int(
@@ -333,10 +335,19 @@ class UsbWriter(QThread):
         )
         try:
             self._validate_target(tail_handle)
+            capacity = self._drive_size(tail_handle)
+            sector_end = offset + self._SECTOR_SIZE
+            if sector_end > capacity:
+                raise OSError(
+                    "buffered tail sector would exceed the target capacity"
+                )
+            tail_sector = tail + b"\x00" * (
+                self._SECTOR_SIZE - len(tail)
+            )
             seek(tail_handle, offset)
             write_bytes_retry(
                 tail_handle,
-                tail,
+                tail_sector,
                 max_retries=3,
                 is_cancelled=self._cancel_requested,
             )

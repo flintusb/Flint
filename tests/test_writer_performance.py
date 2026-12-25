@@ -1520,6 +1520,52 @@ def test_writer_accepts_bare_exact_capacity_with_buffered_tail(
     assert sum(tail_calls[0][1]) >= 0
 
 
+def test_writer_buffered_tail_writes_full_sector(monkeypatch, tmp_path):
+    w, _ = _monkeypatched_writer(monkeypatch, tmp_path)
+    writer_mod = writer
+    monkeypatch.setattr(w, "_validate_target", lambda handle: None)
+    monkeypatch.setattr(w, "_drive_size", lambda handle: 8_000_000)
+    opened: list[int] = []
+    monkeypatch.setattr(
+        writer_mod,
+        "open_drive",
+        lambda *args, **kwargs: opened.append(12345) or 12345,
+    )
+    closed: list[int] = []
+    class _FakeKernel32:
+        def CloseHandle(self, handle):
+            closed.append(handle)
+            return 1
+
+    monkeypatch.setattr(writer_mod, "kernel32", lambda: _FakeKernel32())
+    seeks: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        w,
+        "_seek_drive",
+        lambda handle, offset: seeks.append((handle, offset)),
+    )
+    from core import deviceio
+
+    written: list[bytes] = []
+    monkeypatch.setattr(
+        deviceio,
+        "write_bytes_retry",
+        lambda handle, data, **kwargs: written.append(bytes(data)),
+    )
+    monkeypatch.setattr(writer_mod, "seek", lambda handle, offset: seeks.append((handle, offset)))
+    monkeypatch.setattr(writer_mod, "write_bytes_retry", lambda handle, data, **kwargs: written.append(bytes(data)))
+    monkeypatch.setattr(writer_mod, "flush", lambda handle: None)
+
+    returned = writer.UsbWriter._write_buffered_tail(
+        w, 111, 0, b"T" * 123
+    )
+
+    assert returned == 12345
+    assert len(written) == 1
+    assert written[0][:123] == b"T" * 123
+    assert written[0][123:] == b"\x00" * (4096 - 123)
+
+
 def test_source_on_target_problem_uses_drive_mapping(tmp_path, monkeypatch):
     from core import drives
 
