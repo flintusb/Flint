@@ -64,25 +64,15 @@ def payload_capacity_problem(
     payload: str, drive: dict[str, Any]
 ) -> str | None:
     """Refuse a payload that cannot fit, using its extracted size."""
-    from core.deviceio import sector_aligned
-
     try:
         size = os.path.getsize(payload)
     except OSError as exc:
         return f"could not read {os.path.basename(payload)}: {exc}"
     capacity = drive_capacity(drive)
-    # Raw writes pad the last chunk to a whole sector, so the drive must
-    # hold the padded length, not just the bare image.
-    required = sector_aligned(size)
-    if required > capacity:
-        padding = (
-            f", {required:,} bytes with final sector padding"
-            if required != size
-            else ""
-        )
+    if size > capacity:
         return (
             f"image is larger than target {serial_of(drive)} "
-            f"({size:,} bytes{padding} vs {capacity:,} bytes)"
+            f"({size:,} bytes vs {capacity:,} bytes)"
         )
     return None
 

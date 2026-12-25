@@ -33,8 +33,9 @@ py_native_write(PyObject *self, PyObject *args, PyObject *kwargs)
     unsigned long long chunk_size = WRITER_DEFAULT_CHUNK;
     PyObject *progress = Py_None;
     unsigned long long provided_handle = 0;
+    unsigned long long byte_limit = 0;
     static char *kwlist[] = {"path", "device_path", "chunk_size", "progress",
-                             "device_handle", NULL};
+                             "device_handle", "byte_limit", NULL};
     HANDLE in_handle = INVALID_HANDLE_VALUE;
     HANDLE out_handle = INVALID_HANDLE_VALUE;
     LPVOID buffer = NULL;
@@ -51,9 +52,9 @@ py_native_write(PyObject *self, PyObject *args, PyObject *kwargs)
      * characters outside the ANSI code page; the "s" format plus CreateFileA
      * mis-resolves those, so both are converted to UTF-16 for the W APIs. */
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "UU|KOK", kwlist,
+            args, kwargs, "UU|KOKK", kwlist,
             &path_obj, &device_path_obj, &chunk_size, &progress,
-            &provided_handle))
+            &provided_handle, &byte_limit))
         return NULL;
 
     path = PyUnicode_AsWideCharString(path_obj, NULL);
@@ -117,6 +118,8 @@ py_native_write(PyObject *self, PyObject *args, PyObject *kwargs)
             goto fail;
         total = (unsigned long long)size.QuadPart;
     }
+    if (byte_limit > 0 && byte_limit < total)
+        total = byte_limit;
 
     for (;;) {
         DWORD want = (DWORD)chunk_size;
@@ -302,6 +305,8 @@ static PyMethodDef native_writer_methods[] = {
      "is sector aligned; chunk sizes are rounded to multiples of 4096 bytes.\n"
      "When ``device_handle`` is given it is an already-open, validated write\n"
      "handle owned by the caller: it is neither reopened nor closed here.\n"
+      "``byte_limit`` optionally stops aligned bulk copying before a caller-\n"
+      "managed buffered tail; the caller writes only the remaining real bytes.\n"
      "Returns the number of bytes written. ``progress`` is an optional\n"
      "callable invoked as ``progress(bytes_done, bytes_total)`` after every\n"
      "chunk; raising from it aborts the write."},

@@ -24,7 +24,6 @@ from core.deviceio import (
     kernel32,
     lock_volumes,
     open_drive,
-    sector_aligned,
     seek,
     unlock_volumes,
     write_bytes_retry,
@@ -317,6 +316,44 @@ class UsbWriter(QThread):
             handle, data, max_retries=3, is_cancelled=self._cancel_requested
         )
 
+    def _write_buffered_tail(
+        self, handle: int, offset: int, tail: bytes
+    ) -> int:
+        """Close the unbuffered aligned handle, reopen the same device
+        buffered, validate identity again, and write only the real tail bytes.
+        """
+        kernel32().CloseHandle(handle)
+        tail_handle = int(
+            open_drive(
+                self.drive_path,
+                write=True,
+                flags=0,
+                exclusive=not self.letters,
+            )
+        )
+        try:
+            self._validate_target(tail_handle)
+            seek(tail_handle, offset)
+            write_bytes_retry(
+                tail_handle,
+                tail,
+                max_retries=3,
+                is_cancelled=self._cancel_requested,
+            )
+            flush(tail_handle)
+        except Exception:
+            kernel32().CloseHandle(tail_handle)
+            raise
+        return tail_handle
+
+    def _read_tail(self, offset: int, size: int) -> bytes:
+        with open(self.iso_path, "rb") as source:
+            source.seek(offset)
+            data = source.read(size)
+        if len(data) != size:
+            raise OSError("source ended before the final tail")
+        return data
+
     def _flush(self, handle: int) -> None:
         flush(handle)
 
@@ -530,22 +567,12 @@ class UsbWriter(QThread):
                 raise ValueError("ISO file is empty")
             handle = self._open_drive()
             target_capacity = self._drive_size(handle)
-            # Raw writes pad the final chunk to a whole sector, so the real
-            # requirement is the padded length, not the bare image size. A
-            # drive that fits the image but not its padding used to fail on
-            # the very last write (after nearly the whole image landed).
-            required = sector_aligned(total)
-            if target_capacity < required:
+            if target_capacity < total:
                 self._finished = True
-                detail = (
-                    f" (needs {required:,} bytes including final sector "
-                    f"padding, drive has {target_capacity:,})"
-                    if required != total
-                    else ""
-                )
                 self.done.emit(
                     False,
-                    f"drive is too small for this image{detail}",
+                    f"drive is too small for this image "
+                    f"(needs {total:,} bytes, drive has {target_capacity:,})",
                 )
                 return
         except Exception as exc:
@@ -576,11 +603,26 @@ class UsbWriter(QThread):
                     # the handle check just closed.
                     if getattr(native_mod, "HANDLE_API", 0):
                         try:
-                            self._run_native(native_mod, total, handle)
+                            remainder = total % self._SECTOR_SIZE
+                            prefix = total - remainder if remainder else total
+                            self._run_native(
+                                native_mod,
+                                prefix,
+                                handle,
+                                byte_limit=prefix if remainder else None,
+                            )
+                            if remainder and not self._cancel_requested():
+                                handle = self._write_buffered_tail(
+                                    handle,
+                                    prefix,
+                                    self._read_tail(prefix, remainder),
+                                )
+                                kernel32().CloseHandle(handle)
+                            else:
+                                kernel32().CloseHandle(handle)
                         finally:
-                            # This branch returns before the write loop's
-                            # finally, so the validated handle is closed here.
-                            kernel32().CloseHandle(handle)
+                            # The branch is completed here, including the
+                            # buffered tail if present.
                             handle = None
                         return
                     logger.warning(
@@ -697,14 +739,35 @@ class UsbWriter(QThread):
                 while chunk := source.read(self.chunk_size):
                     if self._cancel_requested():
                         break
-                    # FILE_FLAG_NO_BUFFERING requires sector-aligned writes.
-                    # Pad the final partial chunk with zeros (like dd).
                     source_chunk_len = len(chunk)
-                    if source_chunk_len % self._SECTOR_SIZE != 0:
-                        pad = self._SECTOR_SIZE - (source_chunk_len % self._SECTOR_SIZE)
-                        chunk = chunk + b"\x00" * pad
                     chunk_start = time.perf_counter()
-                    self._write_chunk(handle, chunk)
+                    is_final = source_written + source_chunk_len == total
+                    is_device = self.drive_path.upper().startswith("\\\\.\\")
+                    if (
+                        is_device
+                        and is_final
+                        and source_chunk_len % self._SECTOR_SIZE != 0
+                    ):
+                        tail_len = source_chunk_len % self._SECTOR_SIZE
+                        prefix_len = source_chunk_len - tail_len
+                        if prefix_len:
+                            self._write_chunk(handle, chunk[:prefix_len])
+                        handle = self._write_buffered_tail(
+                            handle,
+                            source_written + prefix_len,
+                            chunk[prefix_len:],
+                        )
+                    else:
+                        # FILE_FLAG_NO_BUFFERING requires sector-aligned writes.
+                        # Preserve padded writes for aligned/raw and regular
+                        # file targets; regular files are trimmed elsewhere.
+                        if source_chunk_len % self._SECTOR_SIZE != 0:
+                            pad = (
+                                self._SECTOR_SIZE
+                                - source_chunk_len % self._SECTOR_SIZE
+                            )
+                            chunk = chunk + b"\x00" * pad
+                        self._write_chunk(handle, chunk)
                     durations.append(time.perf_counter() - chunk_start)
                     sizes.append(len(chunk))
                     source_written += source_chunk_len
@@ -785,6 +848,7 @@ class UsbWriter(QThread):
         native_mod: Any,
         total: int,
         device_handle: int | None = None,
+        byte_limit: int | None = None,
     ) -> None:
         """Raw write through the compiled native extension.
 
@@ -828,12 +892,15 @@ class UsbWriter(QThread):
         self.phase.emit("Writing (native)")
         try:
             if device_handle is not None:
+                native_kwargs = {"device_handle": device_handle}
+                if byte_limit is not None:
+                    native_kwargs["byte_limit"] = byte_limit
                 written = native_mod.native_write(
                     self.iso_path,
                     self.drive_path,
                     self.chunk_size,
                     on_progress,
-                    device_handle=device_handle,
+                    **native_kwargs,
                 )
             else:
                 written = native_mod.native_write(

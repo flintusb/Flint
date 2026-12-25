@@ -50,7 +50,7 @@ def test_serial_and_letter_helpers():
     assert display_letters({}) == "-"
 
 
-def test_payload_capacity_problem_accounts_for_final_sector_padding(
+def test_payload_capacity_problem_accepts_bare_fit_at_exact_capacity(
     tmp_path, monkeypatch
 ):
     from core import preflight
@@ -59,13 +59,15 @@ def test_payload_capacity_problem_accounts_for_final_sector_padding(
     image = tmp_path / "small.img"
     image.write_bytes(b"x" * 123)
     drive = {"serial": "SERIAL"}
-    # 123 bytes pads to 4096, which fits exactly.
+    # 123 bytes fits a 123-byte capacity even though it needs 4096 padded bytes.
     assert preflight.payload_capacity_problem(str(image), drive) is None
 
-    monkeypatch.setattr(preflight, "drive_capacity", lambda drive: 4095)
+    monkeypatch.setattr(preflight, "drive_capacity", lambda drive: 122)
     problem = preflight.payload_capacity_problem(str(image), drive)
     assert problem is not None
-    assert "4,096 bytes with final sector padding" in problem
+    assert "123 bytes" in problem
+    assert "122 bytes" in problem
+    assert "padding" not in problem
     assert "SERIAL" in problem
 
 

@@ -418,7 +418,13 @@ class _FakeNative:
         self.handles = []
 
     def native_write(
-        self, path, device_path, chunk_size, progress=None, device_handle=None
+        self,
+        path,
+        device_path,
+        chunk_size,
+        progress=None,
+        device_handle=None,
+        byte_limit=None,
     ):
         self.calls.append((path, device_path, chunk_size))
         self.handles.append(device_handle)
@@ -435,6 +441,11 @@ def _monkeypatched_writer(monkeypatch, tmp_path, **kwargs):
     monkeypatch.setattr(w, "_open_drive", lambda: ctypes.c_void_p(12345))
     monkeypatch.setattr(w, "_drive_size", lambda handle: 10_000_000)
     monkeypatch.setattr(w, "_flush", lambda handle: None)
+    monkeypatch.setattr(
+        w,
+        "_write_buffered_tail",
+        lambda handle, offset, tail: handle,
+    )
     # Keep unit tests off the real volume→disk IOCTL; the guard itself is
     # tested directly in test_source_on_target_problem_uses_drive_mapping.
     from core import drives as _drives
@@ -457,10 +468,9 @@ def test_writer_inner_python_path_uses_chunk_size(tmp_path, monkeypatch):
     w._run_inner()
 
     assert sizes and max(sizes) <= 4096
-    # Final chunk is padded to sector alignment, so sum >= payload.
-    import math
-    assert sum(sizes) >= len(payload)
-    assert sum(sizes) == math.ceil(len(payload) / 4096) * 4096
+    # The Python path writes the full-sector prefix aligned and leaves
+    # the final sub-sector tail to the buffered-tail helper.
+    assert sum(sizes) == len(payload) - len(payload) % 4096
 
 
 def test_writer_inner_native_dispatch(tmp_path, monkeypatch):
@@ -493,8 +503,8 @@ def test_writer_inner_native_falls_back_when_missing(tmp_path, monkeypatch):
 
     w._run_inner()
 
-    import math
-    assert sizes and sum(sizes) == math.ceil(len(payload) / 4096) * 4096
+    assert sizes
+    assert sum(sizes) == len(payload) - len(payload) % 4096
 
 
 def test_writer_chunk_size_clamped_to_minimum():
@@ -511,7 +521,13 @@ class _ShortNative:
     HANDLE_API = 1
 
     def native_write(
-        self, path, device_path, chunk_size, progress=None, device_handle=None
+        self,
+        path,
+        device_path,
+        chunk_size,
+        progress=None,
+        device_handle=None,
+        byte_limit=None,
     ):
         return 1
 
@@ -1080,6 +1096,7 @@ def test_native_dispatch_uses_and_then_closes_the_preflight_handle(
             chunk_size,
             progress=None,
             device_handle=None,
+            byte_limit=None,
         ):
             events.append(f"native-write:{device_handle}")
             return os.path.getsize(path)
@@ -1448,15 +1465,10 @@ def test_filecopy_cancel_after_persistence_skips_tpm_patch(tmp_path, monkeypatch
 # ------------------------------------- capacity / source-target guards ------
 
 
-def test_writer_refuses_when_padded_image_does_not_fit(tmp_path, monkeypatch):
-    """The final chunk is padded to 4 KiB: capacity must cover the padding.
-
-    A drive that fits the bare image but not its padded final sector used to
-    accept the job and fail on the very last write, after nearly the whole
-    image had landed.
-    """
+def test_writer_refuses_when_bare_image_does_not_fit(tmp_path, monkeypatch):
+    """Capacity is compared to the bare image, not sector-padded bytes."""
     w, payload = _monkeypatched_writer(monkeypatch, tmp_path)
-    monkeypatch.setattr(w, "_drive_size", lambda handle: len(payload))
+    monkeypatch.setattr(w, "_drive_size", lambda handle: len(payload) - 1)
     writes: list[int] = []
     monkeypatch.setattr(
         w, "_write_chunk", lambda handle, data: writes.append(len(data))
@@ -1468,8 +1480,8 @@ def test_writer_refuses_when_padded_image_does_not_fit(tmp_path, monkeypatch):
 
     assert results and results[0][0] is False
     assert "drive is too small" in results[0][1]
-    assert "padding" in results[0][1]
-    assert writes == [], "nothing may be written once the padding cannot fit"
+    assert "padding" not in results[0][1]
+    assert writes == [], "nothing may be written once the bare image cannot fit"
 
 
 def test_writer_accepts_exact_capacity_when_padded_image_fits(
@@ -1484,6 +1496,28 @@ def test_writer_accepts_exact_capacity_when_padded_image_fits(
     w._run_inner()
 
     assert w._finished is False
+
+
+def test_writer_accepts_bare_exact_capacity_with_buffered_tail(
+    tmp_path, monkeypatch
+):
+    w, payload = _monkeypatched_writer(monkeypatch, tmp_path)
+    capacity = len(payload)
+    monkeypatch.setattr(w, "_drive_size", lambda handle: capacity)
+    monkeypatch.setattr(w, "_write_chunk", lambda handle, data: None)
+    tail_calls: list[tuple[int, bytes]] = []
+
+    def _fake_tail(handle, offset, tail):
+        tail_calls.append((offset, tail))
+        return handle
+
+    monkeypatch.setattr(w, "_write_buffered_tail", _fake_tail)
+
+    w._run_inner()
+
+    assert w._finished is False
+    assert len(tail_calls) == 1
+    assert sum(tail_calls[0][1]) >= 0
 
 
 def test_source_on_target_problem_uses_drive_mapping(tmp_path, monkeypatch):
