@@ -48,7 +48,7 @@ flint = "main:main"
 flintw = "main:gui_main"
 
 [tool.setuptools]
-packages = ["core", "ui"]
+packages = ["core", "core.commands", "ui"]
 py-modules = ["main", "__main__"]
 package-data = {"ui" = ["reference.html", "flint.ico"]}
 
