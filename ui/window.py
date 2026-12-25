@@ -94,6 +94,7 @@ from core.wipe import WipeWorker
 from core.writer import DEFAULT_CHUNK_SIZE, UsbWriter
 from ui import dialogs, style
 from ui.operations import OperationKind, OperationRegistry, normalize_device
+from ui.queue_controller import QueueController
 from ui.updates_controller import UpdateController
 from ui.widgets import (
     _HELP_TIPS,
@@ -113,6 +114,7 @@ from ui.widgets import (
     _windows_uses_dark_mode,
     file_stamp,
 )
+from ui.write_controller import WriteController
 
 logger = logging.getLogger("flint")
 
@@ -234,9 +236,122 @@ def _com_vtable(
     )
 
 
+class _ControllerState:
+    """Compatibility descriptor for state now owned by a controller."""
+
+    def __init__(self, controller: str, field: str) -> None:
+        self._controller = controller
+        self._field = field
+
+    def __get__(self, instance: Any, owner: type | None = None) -> Any:
+        if instance is None:
+            return self
+        return getattr(getattr(instance, self._controller), self._field)
+
+    def __set__(self, instance: Any, value: Any) -> None:
+        setattr(getattr(instance, self._controller), self._field, value)
+
+
 class MainWindow(QMainWindow):
+    # Existing private spellings remain the compatibility surface used by
+    # the window and tests; ownership of these values lives in controllers.
+    _queue_items = _ControllerState("_queue_controller", "items")
+    _queue_index = _ControllerState("_queue_controller", "index")
+    _queue_active = _ControllerState("_queue_controller", "active")
+    _queue_ok = _ControllerState("_queue_controller", "successes")
+    _queue_last_succeeded = _ControllerState(
+        "_queue_controller", "last_succeeded"
+    )
+    _fleet = _ControllerState("_queue_controller", "fleet")
+    _fleet_busy = _ControllerState("_queue_controller", "fleet_busy")
+    _fleet_image_index = _ControllerState(
+        "_queue_controller", "fleet_image_index"
+    )
+    _fleet_drive = _ControllerState("_queue_controller", "fleet_drive")
+    _sidecar_worker = _ControllerState(
+        "_queue_controller", "sidecar_worker"
+    )
+    _queue_sidecar_index = _ControllerState(
+        "_queue_controller", "sidecar_index"
+    )
+    _queue_sidecar_image = _ControllerState(
+        "_queue_controller", "sidecar_image"
+    )
+    _queue_sidecar_drive = _ControllerState(
+        "_queue_controller", "sidecar_drive"
+    )
+    _queue_hash_worker = _ControllerState(
+        "_queue_controller", "hash_worker"
+    )
+    _queue_hash_index = _ControllerState(
+        "_queue_controller", "hash_index"
+    )
+    _queue_hash_image = _ControllerState(
+        "_queue_controller", "hash_image"
+    )
+    _queue_hash_drive = _ControllerState(
+        "_queue_controller", "hash_drive"
+    )
+    _queue_hash_stamp = _ControllerState(
+        "_queue_controller", "hash_stamp"
+    )
+    _queue_probe_worker = _ControllerState(
+        "_queue_controller", "probe_worker"
+    )
+    _queue_probe_index = _ControllerState(
+        "_queue_controller", "probe_index"
+    )
+    _queue_probe_image = _ControllerState(
+        "_queue_controller", "probe_image"
+    )
+    _queue_probe_drive = _ControllerState(
+        "_queue_controller", "probe_drive"
+    )
+    _queue_flags = _ControllerState("_queue_controller", "flags")
+    _queue_flags_image = _ControllerState(
+        "_queue_controller", "flags_image"
+    )
+
+    _writer = _ControllerState("_write_controller", "writer")
+    _hash_worker = _ControllerState("_write_controller", "hash_worker")
+    _hash_payload = _ControllerState("_write_controller", "hash_payload")
+    _write_hash_stamp = _ControllerState(
+        "_write_controller", "write_hash_stamp"
+    )
+    _writing = _ControllerState("_write_controller", "writing")
+    _write_started = _ControllerState("_write_controller", "started")
+    _write_duration = _ControllerState("_write_controller", "duration")
+    _write_was_filecopy = _ControllerState(
+        "_write_controller", "was_filecopy"
+    )
+    _verify_handled = _ControllerState(
+        "_write_controller", "verify_handled"
+    )
+    _verification_in_writer = _ControllerState(
+        "_write_controller", "verification_in_writer"
+    )
+    _last_verify_message = _ControllerState(
+        "_write_controller", "last_verify_message"
+    )
+    _last_verify_digest = _ControllerState(
+        "_write_controller", "last_verify_digest"
+    )
+    _retry_payload = _ControllerState(
+        "_write_controller", "retry_payload"
+    )
+    _active_write_image = _ControllerState(
+        "_write_controller", "active_image"
+    )
+    _write_note = _ControllerState("_write_controller", "note")
+
     def __init__(self) -> None:
         super().__init__()
+        self._queue_controller = QueueController(
+            self, retire=lambda worker: self._retire(worker)
+        )
+        self._write_controller = WriteController(
+            self, retire=lambda worker: self._retire(worker)
+        )
         self.setWindowTitle("Flint")
 
         # Dark title bar on Windows 10/11
@@ -269,7 +384,6 @@ class MainWindow(QMainWindow):
         self._current_drive: dict[str, Any] | None = None
         self._active_write_drive: dict[str, Any] | None = None
         self._drives: list[dict[str, Any]] = []
-        self._writer: UsbWriter | None = None
         self._iso_sha256_cache: dict[str, str] = {}
         self._page_verifier: VerifyWorker | None = None
         self._verifier: VerifyWorker | None = None
@@ -282,49 +396,21 @@ class MainWindow(QMainWindow):
         self._backup_drive: dict[str, Any] | None = None
         self._clone_source: dict[str, Any] | None = None
         self._clone_target: dict[str, Any] | None = None
-        self._queue_items: list[str] = []
-        self._queue_index = 0
-        self._queue_active = False
-        self._queue_ok = 0
-        self._queue_last_succeeded = False
-        self._fleet: FleetSession | None = None
-        self._fleet_busy = False
-        self._fleet_image_index = 0
-        self._fleet_drive: dict[str, Any] | None = None
         # W4: the image the writer is actually flashing. Queue and fleet runs
         # write images that were never loaded into the drop zone, so the
         # report/history/copy-report must not name the drop-zone selection.
-        self._active_write_image: str = ""
         self._sidecar_status = "missing"
         self._sidecar_detail = ""
         # U12/U14: image hashing and sidecar checks run on worker threads;
         # these hold the in-flight one and the payload to resume with.
-        self._hash_worker: IsoWorker | None = None
-        self._hash_payload: tuple[Any, ...] | None = None
-        self._write_hash_stamp: tuple[int, int, int, int] | None = None
-        self._sidecar_worker: SidecarCheckWorker | None = None
-        self._queue_sidecar_index = 0
-        self._queue_sidecar_image = ""
-        self._queue_sidecar_drive: dict[str, Any] | None = None
         # F4: the queue/fleet sidecar check needs the real digest, hashed off
         # the GUI thread. The stat stamp makes a cached digest unusable as
         # soon as the image file changes.
-        self._queue_hash_worker: IsoWorker | None = None
-        self._queue_hash_index = 0
-        self._queue_hash_image = ""
-        self._queue_hash_drive: dict[str, Any] | None = None
-        self._queue_hash_stamp: tuple[int, int, int, int] | None = None
         self._iso_sha256_meta: dict[str, tuple[int, int, int, int]] = {}
         # A-06: per-item ISO detection for queue/fleet writes.  The drop
         # zone's _iso_* flags describe a different image, so a queue item
         # must carry its own linux/windows/hybrid result into the shared
         # writer-option preflight.
-        self._queue_probe_worker: IsoDetectWorker | None = None
-        self._queue_probe_index = 0
-        self._queue_probe_image = ""
-        self._queue_probe_drive: dict[str, Any] | None = None
-        self._queue_flags: tuple[bool, bool, bool] | None = None
-        self._queue_flags_image = ""
         # U20: non-destructive counterfeit-capacity probe.
         self._fake_worker: FakeCapacityWorker | None = None
         # U09: unfinished job manifests offered back to the queue.
@@ -346,15 +432,6 @@ class MainWindow(QMainWindow):
         self._controls: list[QWidget] = []
         self._operations = OperationRegistry()
         self._operation_slots: dict[str, int] = {}
-        self._writing = False
-        self._write_started = 0.0
-        self._write_duration = 0.0
-        self._write_was_filecopy = False
-        self._verify_handled = False
-        self._verification_in_writer = False
-        self._last_verify_message = ""
-        self._last_verify_digest = ""
-        self._retry_payload: tuple[Any, ...] | None = None
         self._iso_linux = False
         self._iso_windows = False
         self._iso_hybrid = False
@@ -2863,18 +2940,19 @@ class MainWindow(QMainWindow):
                 if worker is not None and worker not in zone_workers:
                     zone_workers.append(worker)
         active: tuple[Any, ...] = (
-            self._writer,
-            self._hash_worker,
-            self._sidecar_worker,
-            self._queue_probe_worker,
-            self._queue_hash_worker,
-            self._fake_worker,
-            self._page_verifier,
-            self._verifier,
-            self._wipe_worker,
-            self._backup_worker,
-            self._clone_worker,
-        ) + self._updates.live_workers() + tuple(zone_workers)
+            self._write_controller.live_workers()
+            + self._queue_controller.live_workers()
+            + (
+                self._fake_worker,
+                self._page_verifier,
+                self._verifier,
+                self._wipe_worker,
+                self._backup_worker,
+                self._clone_worker,
+            )
+            + self._updates.live_workers()
+            + tuple(zone_workers)
+        )
         # Cancel and wait for every live worker with the event loop pumping.
         # Never destroy a running QThread (that aborts the process and
         # abandons the drive mid-write); if a worker is still alive after the
@@ -2894,6 +2972,8 @@ class MainWindow(QMainWindow):
             if time.monotonic() > deadline:
                 break
         self._updates.detach_workers()
+        self._write_controller.detach_workers()
+        self._queue_controller.detach_workers()
         self._operations.shutdown()
         self._operation_slots.clear()
         for worker in active:
@@ -4590,28 +4670,23 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(False)
         self._cancel_btn.setEnabled(True)
         self._wipe_btn.setEnabled(False)
-        self._writing = True
-        self._write_started = time.perf_counter()
-        self._write_duration = 0.0
+        self._write_controller.prepare_write(
+            started=time.perf_counter(),
+            payload=(
+                iso,
+                drive_path,
+                drive_letters,
+                writer_kwargs,
+                drive,
+            ),
+            verification=bool(writer_kwargs.get("verify_after_write", False)),
+            image=iso,
+        )
         self._poller.suspend()
-        self._verify_handled = False
-        self._last_verify_message = ""
-        self._last_verify_digest = ""
-        self._verification_in_writer = bool(
-            writer_kwargs.get("verify_after_write", False)
-        )
-        self._retry_payload = (
-            iso,
-            drive_path,
-            drive_letters,
-            writer_kwargs,
-            drive,
-        )
         # W4: remember what is actually being written. Queue/fleet items
         # never pass through the drop zone, and the zone can be cleared or
         # re-pointed while a write runs, so the report, the history entry
         # and the boot probe must not read it back.
-        self._active_write_image = iso
         self._active_write_drive = drive
         if self._tray is not None:
             self._tray.setToolTip("Flint \u2014 Writing\u2026")
@@ -4624,8 +4699,7 @@ class MainWindow(QMainWindow):
             target_identity=DriveIdentity.from_drive(drive),
             **writer_kwargs,
         )
-        self._writer = writer
-        self._write_note: str | None = None
+        self._write_controller.attach_writer(writer)
         writer.mode.connect(self._on_write_mode)
         writer.note.connect(self._on_write_note)
         writer.progress.connect(self._on_write_progress)
@@ -4655,7 +4729,7 @@ class MainWindow(QMainWindow):
         """U12: hash the image for the fleet manifest off the GUI thread."""
         if self._hash_worker is not None and self._hash_worker.isRunning():
             return
-        self._hash_payload = (
+        payload = (
             iso,
             drive_path,
             drive_letters,
@@ -4666,18 +4740,23 @@ class MainWindow(QMainWindow):
         self._done_bar.setVisible(False)
         self._set_controls_enabled(False)
         self._cancel_btn.setEnabled(True)
-        self._writing = True
-        self._write_started = time.perf_counter()
-        self._write_duration = 0.0
+        self._write_controller.prepare_write(
+            started=time.perf_counter(),
+            payload=payload,
+            verification=bool(
+                writer_kwargs.get("verify_after_write", False)
+            ),
+            image=iso,
+        )
         self._poller.suspend()
-        self._verify_handled = False
         self._progress.set_phase("Hashing image")
         self._progress.set_progress(0)
         if self._tray is not None:
             self._tray.setToolTip("Flint \u2014 Hashing image\u2026")
         worker = IsoWorker(iso)
-        self._write_hash_stamp = self._file_stamp(iso)
-        self._hash_worker = worker
+        self._write_controller.attach_hash(
+            worker, payload, self._file_stamp(iso)
+        )
         worker.hash_done.connect(self._on_write_hash_done)
         worker.progress.connect(self._progress.set_progress)
         worker.start()
@@ -4686,13 +4765,12 @@ class MainWindow(QMainWindow):
         worker = self._hash_worker
         if worker is None:
             return
-        cancelled = worker.isInterruptionRequested()
-        self._hash_worker = None
-        self._retire(worker)
-        payload = self._hash_payload
-        self._hash_payload = None
-        stamp = self._write_hash_stamp
-        self._write_hash_stamp = None
+        completion = self._write_controller.finish_hash(worker)
+        if completion is None:
+            return
+        cancelled = completion.cancelled
+        payload = completion.payload
+        stamp = completion.stamp
         if cancelled:
             self._reset_after_hash()
             return
@@ -4758,18 +4836,13 @@ class MainWindow(QMainWindow):
     def _on_write_finished(
         self, ok: bool, message: str, worker: UsbWriter
     ) -> None:
-        if worker is not self._writer:
+        if not self._write_controller.finish_writer(
+            worker, time.perf_counter()
+        ):
             # Stale signal from a superseded writer (e.g. a retry started
             # after this writer finished): never treat it as current, but
             # still collect it for graceful shutdown.
-            self._retire(worker)
             return
-        if self._write_duration == 0.0:
-            self._write_duration = (
-                time.perf_counter() - self._write_started
-            )
-        self._writer = None
-        self._retire(worker)
         if (
             not ok
             and message == "cancelled"
@@ -5452,10 +5525,7 @@ class MainWindow(QMainWindow):
         # Queue writes are still flash writes: the confirmation above already
         # names the drive and image count. Keep the typed challenge for
         # wipe/clone instead of charging it on every routine flash.
-        self._queue_items = images
-        self._queue_index = 0
-        self._queue_ok = 0
-        self._queue_active = True
+        self._queue_controller.begin(images)
         for index in range(self._queue_list.count()):
             self._mark_queue_item(index, "pending")
         self._start_queue_item(0)
@@ -5553,11 +5623,9 @@ class MainWindow(QMainWindow):
         is_windows: bool,
         is_hybrid: bool,
     ) -> None:
-        worker = self._queue_probe_worker
+        worker = self._queue_controller.take_worker("probe_worker")
         if worker is None:
             return
-        self._queue_probe_worker = None
-        self._retire(worker)
         if not self._queue_probe_image or path != self._queue_probe_image:
             return
         image = self._queue_probe_image
@@ -5679,8 +5747,9 @@ class MainWindow(QMainWindow):
         sender = self.sender()
         if sender is not None and sender is not worker:
             return
-        self._queue_hash_worker = None
-        self._retire(worker)
+        worker = self._queue_controller.take_worker("hash_worker")
+        if worker is None:
+            return
         if not self._queue_hash_image or path != self._queue_hash_image:
             return
         index = self._queue_hash_index
@@ -5731,11 +5800,9 @@ class MainWindow(QMainWindow):
     def _on_queue_sidecar_checked(
         self, image: str, status: str, _detail: str
     ) -> None:
-        worker = self._sidecar_worker
+        worker = self._queue_controller.take_worker("sidecar_worker")
         if worker is None:
             return
-        self._sidecar_worker = None
-        self._retire(worker)
         if not self._queue_sidecar_image or image != self._queue_sidecar_image:
             return
         self._queue_sidecar_image = ""
@@ -5771,7 +5838,7 @@ class MainWindow(QMainWindow):
         if not self._queue_active:
             self._finish_operation("queue")
             return
-        self._queue_active = False
+        self._queue_controller.stop()
         self._finish_operation("queue")
         self._writing = False
         if not self._write_in_progress():
@@ -5860,7 +5927,7 @@ class MainWindow(QMainWindow):
         if self._fleet_busy:
             self._disarm_fleet(reason)
             return
-        self._queue_active = False
+        self._queue_controller.stop()
         self._finish_operation("queue")
         self._writing = False
         if not self._write_in_progress():
@@ -5881,18 +5948,15 @@ class MainWindow(QMainWindow):
 
     def _maybe_start_next_queue_item(self) -> None:
         """Called after each flash finishes while a queue is active."""
-        if not self._queue_active:
+        advance = self._queue_controller.advance()
+        if advance is None:
             return
-        index = self._queue_index
-        succeeded = self._queue_last_succeeded
-        self._queue_index += 1
-        if succeeded:
-            self._queue_ok += 1
+        index = advance.index
+        if advance.succeeded:
             self._mark_queue_item(index, "done")
-            if self._queue_index < len(self._queue_items):
-                self._start_queue_item(self._queue_index)
+            if advance.next_index < advance.total:
+                self._start_queue_item(advance.next_index)
             else:
-                self._queue_active = False
                 self._finish_operation("queue")
                 if not self._write_in_progress():
                     self._poller.resume()
@@ -5901,9 +5965,9 @@ class MainWindow(QMainWindow):
                     kind="success",
                     title="Queue complete",
                     message=(
-                        f"{self._queue_ok} of {len(self._queue_items)} image"
-                        f"{'s' if len(self._queue_items) != 1 else ''} "
-                        f"{'were' if len(self._queue_items) != 1 else 'was'} "
+                        f"{advance.successes} of {advance.total} image"
+                        f"{'s' if advance.total != 1 else ''} "
+                        f"{'were' if advance.total != 1 else 'was'} "
                         "written to "
                         f"{(self._active_write_drive or self._current_drive or {}).get('model') or 'the drive'}."
                     ),
@@ -5911,14 +5975,13 @@ class MainWindow(QMainWindow):
                 )
         else:
             self._mark_queue_item(index, "failed")
-            self._queue_active = False
             self._finish_operation("queue")
             if not self._write_in_progress():
                 self._poller.resume()
             self._progress.set_error(
                 self._friendly_error(
                     "The queue stopped at image "
-                    f"{index + 1} of {len(self._queue_items)}"
+                    f"{index + 1} of {advance.total}"
                 )
             )
             self._completion(
@@ -5986,10 +6049,7 @@ class MainWindow(QMainWindow):
         if not accepted or typed.strip().upper() != "ARM":
             self._fleet_toggle.setChecked(False)
             return
-        self._fleet = FleetSession(images=images)
-        self._fleet_busy = False
-        self._fleet_image_index = 0
-        self._fleet_drive = None
+        self._queue_controller.arm_fleet(FleetSession(images=images))
         self._fleet_banner.setVisible(True)
         self._fleet_status.setVisible(True)
         self._fleet_status.setText(
@@ -6004,10 +6064,7 @@ class MainWindow(QMainWindow):
         self._finish_operation("fleet")
         if self._fleet is None and not self._fleet_busy:
             return
-        self._fleet = None
-        self._fleet_busy = False
-        self._fleet_image_index = 0
-        self._fleet_drive = None
+        self._queue_controller.disarm_fleet()
         self._fleet_banner.setVisible(False)
         self._fleet_status.setVisible(False)
         self._fleet_status.clear()
@@ -6063,28 +6120,25 @@ class MainWindow(QMainWindow):
         ):
             self._disarm_fleet(_MSG_BUSY)
             return
-        self._fleet_drive = drive
-        self._fleet_image_index = 0
-        self._fleet_busy = True
+        self._queue_controller.start_fleet_drive(drive)
         name = drive.get("model") or drive.get("name") or "the drive"
         self._fleet_update_banner(f"Writing to {name}\u2026")
         self._fleet_update_status(drive, "writing")
         self._start_queue_item(0, drive)
 
     def _fleet_finish_image(self, succeeded: bool) -> None:
-        session = self._fleet
-        if session is None or not self._fleet_busy:
+        if self._fleet is None or not self._fleet_busy:
             return
-        self._fleet_busy = False
+        advance = self._queue_controller.finish_fleet_image(succeeded)
+        session = advance.session
+        drive = advance.drive
         self._finish_operation("fleet")
-        drive = self._fleet_drive
         if not succeeded:
             # C03: record the failure so the session reports it instead of
             # looking like everything is fine.
             session.mark_failed()
             if drive is not None:
                 self._fleet_update_status(drive, "failed")
-            self._fleet_drive = None
             self._disarm_fleet()
             self._completion(
                 self,
@@ -6100,9 +6154,8 @@ class MainWindow(QMainWindow):
         if drive is None:
             self._disarm_fleet()
             return
-        self._fleet_image_index += 1
-        if self._fleet_image_index < len(session.images):
-            self._fleet_busy = True
+        if advance.image_index < advance.image_count:
+            self._queue_controller.continue_fleet_drive()
             if (
                 self._begin_operation(
                     "fleet",
@@ -6120,8 +6173,7 @@ class MainWindow(QMainWindow):
             return
         session.mark_flashed(drive)
         self._fleet_update_status(drive, "passed")
-        self._fleet_drive = None
-        self._fleet_image_index = 0
+        self._queue_controller.finish_fleet_drive()
         self._fleet_update_banner(
             f"{session.done_count} done \u2014 waiting for the next drive\u2026"
         )
