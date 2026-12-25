@@ -39,6 +39,21 @@ def _no_elevation(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _safe_test_source_mapping(monkeypatch):
+    """Keep ordinary CLI tests off real volume/WMI mapping.
+
+    Tests that exercise source-on-target policy patch ``disk_relation`` explicitly.
+    """
+    from core import drives
+
+    monkeypatch.setattr(
+        drives,
+        "disk_relation",
+        lambda image_path, target_path: drives.DiskRelation.DIFFERENT_DISK,
+    )
+
+
+@pytest.fixture(autouse=True)
 def _reset_json():
     """main() sets the module-global _JSON flag; each test starts clean."""
     cli._JSON = False

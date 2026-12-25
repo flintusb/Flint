@@ -54,13 +54,6 @@ def _cmd_flash(opts: dict[str, object]) -> int:
             "refusing to flash the system disk (the OS is running from this drive)",
             _cli.EXIT_USAGE,
         )
-    problem = _cli._source_on_target_error(image, drive)
-    if problem:
-        return _cli._result("fail", problem, _cli.EXIT_USAGE)
-    if opts.get("check-fake"):
-        denied = _cli._check_fake_drive(drive, bool(opts.get("yes")))
-        if denied is not None:
-            return denied
     issue = _cli._confirm_drive(
         drive,
         str(opts.get("confirm", "")),
@@ -68,6 +61,13 @@ def _cmd_flash(opts: dict[str, object]) -> int:
     )
     if issue:
         return _cli._result("fail", issue, _cli.EXIT_USAGE)
+    problem = _cli._source_on_target_error(image, drive)
+    if problem:
+        return _cli._result("fail", problem, _cli.EXIT_USAGE)
+    if opts.get("check-fake"):
+        denied = _cli._check_fake_drive(drive, bool(opts.get("yes")))
+        if denied is not None:
+            return denied
     if opts.get("dry-run"):
         image_size = _cli.os.path.getsize(image)
         _cli._eprint("DRY RUN — would flash:")
