@@ -390,7 +390,17 @@ class DriveDetector:
                 )
             return result
 
-        return _run_wmi(_query_drives)
+        records = _run_wmi(_query_drives)
+        for record in records:
+            physical_path = str(record.get("physical_path") or "")
+            if not physical_path:
+                continue
+            wmi_size = int(record.get("size_bytes") or 0)
+            exact_size = self._disk_size_bytes(physical_path, wmi_size)
+            if exact_size > 0:
+                record["size_bytes"] = exact_size
+                record["size_gb"] = round(exact_size / 1_000_000_000)
+        return records
 
     @staticmethod
     def _disk_extents_for_letter(letter: str) -> list[str] | None:

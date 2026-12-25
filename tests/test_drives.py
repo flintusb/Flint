@@ -612,14 +612,78 @@ def test_wmi_detector_emits_exact_size_bytes(monkeypatch):
     det = drives.DriveDetector()
     monkeypatch.setattr(det, "_system_disk_paths", lambda: set())
     monkeypatch.setattr(det, "_drive_letters", lambda d: ["E"])
+    monkeypatch.setattr(det, "_disk_size_bytes", lambda path, volume: 8_039_432_192)
+
+    result = det._list_with_wmi()
+
+    assert len(result) == 1
+    assert result[0]["size_bytes"] == 8_039_432_192
+    assert result[0]["size_gb"] == 8
+    assert result[0]["physical_path"] == r"\\.\PHYSICALDRIVE1"
+    assert result[0]["serial"] == "SN-FAKE-1"
+
+
+def test_wmi_detector_falls_back_to_wmi_size(monkeypatch):
+    disk = types.SimpleNamespace(
+        DeviceID=r"\\.\PHYSICALDRIVE1",
+        MediaType="Removable Media",
+        InterfaceType="USB",
+        Size="8004636160",
+        Caption="Fake Stick",
+        Model="Fake Stick",
+        SerialNumber="SN-FAKE-1",
+    )
+    conn = types.SimpleNamespace(Win32_DiskDrive=lambda: [disk])
+    monkeypatch.setattr(drives.wmi, "WMI", lambda: conn)
+
+    det = drives.DriveDetector()
+    monkeypatch.setattr(det, "_system_disk_paths", lambda: set())
+    monkeypatch.setattr(det, "_drive_letters", lambda d: ["E"])
+
+    monkeypatch.setattr(det, "_disk_size_bytes", lambda path, volume_size: volume_size)
 
     result = det._list_with_wmi()
 
     assert len(result) == 1
     assert result[0]["size_bytes"] == 8_004_636_160
     assert result[0]["size_gb"] == 8
-    assert result[0]["physical_path"] == r"\\.\PHYSICALDRIVE1"
-    assert result[0]["serial"] == "SN-FAKE-1"
+
+
+def test_wmi_detector_does_not_probe_filtered_disks(monkeypatch):
+    system_disk = types.SimpleNamespace(
+        DeviceID=r"\\.\PHYSICALDRIVE0",
+        MediaType="Fixed hard disk media",
+        InterfaceType="SCSI",
+        Size="100",
+        Caption="System",
+        Model="System",
+        SerialNumber="SYS",
+    )
+    fixed_disk = types.SimpleNamespace(
+        DeviceID=r"\\.\PHYSICALDRIVE1",
+        MediaType="Fixed hard disk media",
+        InterfaceType="SCSI",
+        Size="200",
+        Caption="Fixed",
+        Model="Fixed",
+        SerialNumber="FIXED",
+    )
+    conn = types.SimpleNamespace(
+        Win32_DiskDrive=lambda: [system_disk, fixed_disk]
+    )
+    monkeypatch.setattr(drives.wmi, "WMI", lambda: conn)
+
+    det = drives.DriveDetector()
+    monkeypatch.setattr(det, "_system_disk_paths", lambda: {r"\\.\PHYSICALDRIVE0"})
+    probed: list[str] = []
+    monkeypatch.setattr(
+        det,
+        "_disk_size_bytes",
+        lambda path, volume_size: probed.append(path) or volume_size,
+    )
+
+    assert det._list_with_wmi() == []
+    assert probed == []
 
 
 def test_drive_poller_keeps_interruption_requested_before_start():
