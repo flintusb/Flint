@@ -1708,9 +1708,6 @@ class MainWindow(QMainWindow):
         settings_action = menu.addAction("Settings")
         assert settings_action is not None
         settings_action.triggered.connect(lambda: self._on_nav_clicked(3))
-        reference_action = menu.addAction("UI reference")
-        assert reference_action is not None
-        reference_action.triggered.connect(self._show_reference)
         cli_action = menu.addAction("Command line\u2026")
         assert cli_action is not None
         cli_action.setToolTip("Show the flint command-line overview")

@@ -506,7 +506,7 @@ Flint/
 ├── ui/                   # PyQt6 GUI
 │   ├── window.py         # Main window
 │   ├── dialogs.py, style.py, chamfer.py
-│   ├── reference.html    # UI reference, opened from the ⋯ menu (bundled into the exe)
+│   ├── reference.html    # Bundled UI reference document
 │   └── flint.ico
 ├── tests/                # pytest suite (unit + pytest-qt)
 ├── scripts/

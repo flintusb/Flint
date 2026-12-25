@@ -143,7 +143,6 @@ def test_dots_menu_opens_settings_page(qapp, tmp_path):
         texts = [a.text() for a in w._build_dots_menu().actions()]
         assert texts == [
             "Settings",
-            "UI reference",
             "Command line\u2026",
             "",
             "Check for updates\u2026",

@@ -362,7 +362,7 @@ def test_boot_layout_label_prefers_gpt_over_protective_mbr():
     assert MainWindow._boot_layout_label({}) == "no boot signature"
 
 
-def test_ui_reference_is_reachable_from_the_dots_menu(qapp, tmp_path):
+def test_ui_reference_is_not_offered_in_the_dots_menu(qapp, tmp_path):
     import os
 
     w = _make_window(qapp, tmp_path)
@@ -373,7 +373,7 @@ def test_ui_reference_is_reachable_from_the_dots_menu(qapp, tmp_path):
         assert path.endswith("reference.html")
 
         texts = [action.text() for action in w._build_dots_menu().actions()]
-        assert "UI reference" in texts
+        assert "UI reference" not in texts
     finally:
         w._shutdown()
 
