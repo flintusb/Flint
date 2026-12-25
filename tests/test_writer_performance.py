@@ -1643,6 +1643,14 @@ def test_source_on_target_problem_uses_drive_mapping(tmp_path, monkeypatch):
     )
     assert w._source_on_target_problem() is None
 
+    def fail_mapping(image, target):
+        raise OSError("mapping unavailable")
+
+    monkeypatch.setattr(drives, "disk_relation", fail_mapping)
+    problem = w._source_on_target_problem()
+    assert problem is not None
+    assert "could not determine" in problem
+
 
 def test_writer_run_refuses_source_on_target_before_any_work(
     tmp_path, monkeypatch

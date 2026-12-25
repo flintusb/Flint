@@ -169,7 +169,7 @@ def _serial_of(drive: dict[str, Any]) -> str:
 
 
 def _identity_of(drive: dict[str, Any]) -> Any:
-    """Confirmed target identity passed to the raw-device workers."""
+    """Confirmed drive identity passed to raw-device workers."""
     from core.identity import DriveIdentity
 
     return DriveIdentity.from_drive(drive)
@@ -217,6 +217,7 @@ def _record_flash_history(
                 drive_serial=str(drive.get("serial") or "") or None,
                 operation="flash",
                 drive_path=str(drive.get("physical_path") or "") or None,
+                iso_path=image,
             )
         )
     except Exception:
@@ -431,6 +432,9 @@ def _run_worker(worker: Any) -> tuple[bool, str]:
         loop.exec()
     except KeyboardInterrupt:
         _cli._drain_after_cancel(worker, loop, outcome)
+    wait = getattr(worker, "wait", None)
+    if callable(wait):
+        wait()
     return bool(outcome.get("ok", False)), str(outcome.get("message", ""))
 
 

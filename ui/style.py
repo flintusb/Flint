@@ -677,10 +677,7 @@ QFrame#driveChip:focus {
     border-color: @muted;
 }
 
-/* NOTE: Qt ignores pseudo-states on non-final compounds, so this `:focus`
-   matches unconditionally - the muted border is effectively always drawn
-   (shipped behavior; do not "fix" without accepting a visual change). */
-QWidget#toggleSwitch:focus QLabel#toggleTrack {
+QWidget#toggleTrack[focused="true"] {
     border: 1px solid @muted;
 }
 

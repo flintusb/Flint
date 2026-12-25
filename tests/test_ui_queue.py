@@ -256,6 +256,30 @@ def test_drives_ready_clears_on_empty_without_error(qapp, tmp_path):
         w._shutdown()
 
 
+def test_drive_detection_error_does_not_claim_no_drive_was_found(
+    qapp, tmp_path
+):
+    from types import SimpleNamespace
+
+    w = _make_window(qapp, tmp_path)
+    try:
+        w._drives = []
+        w._current_drive = None
+        w._detector = SimpleNamespace(last_error="device query failed")
+        w._is_elevated = lambda: True
+
+        w._update_drive_ui()
+
+        assert w._drive_name.text() == "Drive detection failed"
+        assert w._drive_sub.text() == "Check Windows device access"
+        assert "could not enumerate" in w._target_detail.text()
+        assert "plug in" not in w._target_detail.text()
+        assert "detection failed" in w._subtitle.text().lower()
+        assert "unavailable" in w._verify_target.text().lower()
+    finally:
+        w._shutdown()
+
+
 def test_fleet_tick_passes_skip_flashed_setting(qapp, tmp_path, monkeypatch):
     from ui import window as window_mod
 

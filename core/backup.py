@@ -204,10 +204,7 @@ class BackupWorker(QThread):
                 # is nothing to flush on that side.  Only the output file
                 # needs to reach the disk.
                 if out_file is not None:
-                    try:
-                        os.fsync(out_file.fileno())
-                    except OSError:
-                        pass
+                    os.fsync(out_file.fileno())
                 # Verify the backup file matches what we read from the drive
                 self.phase.emit("Verifying backup")
                 verify_digest = hashlib.sha256()

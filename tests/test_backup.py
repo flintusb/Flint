@@ -4,6 +4,7 @@ error paths and handle lifecycle (no real hardware)."""
 import ctypes
 import hashlib
 
+import core.backup as backup_mod
 from core.backup import BackupWorker
 
 
@@ -132,6 +133,25 @@ def test_backup_read_failure_reported(tmp_path, monkeypatch):
     events = _run(worker)
 
     assert events["done"] == [(False, "simulated read failure")]
+
+
+def test_backup_fsync_failure_is_reported_and_partial_removed(
+    tmp_path, monkeypatch
+):
+    fake = _FakeReads(b"\x01" * (64 * 1024))
+    out = tmp_path / "backup.img"
+    worker = _make_worker(fake, out)
+    _patch_kernel(monkeypatch)
+
+    def fail_fsync(_fd):
+        raise OSError("simulated flush failure")
+
+    monkeypatch.setattr(backup_mod.os, "fsync", fail_fsync)
+    events = _run(worker)
+
+    assert events["done"] == [(False, "simulated flush failure")]
+    assert not out.exists()
+    assert not (tmp_path / "backup.img.partial").exists()
 
 
 def test_backup_reports_open_failure(tmp_path):

@@ -328,7 +328,14 @@ def whole_drive_scan(
         progress=progress,
         is_cancelled=is_cancelled,
     )
-    bad = [{"offset": off, "length": chunk_size} for off in raw["bad_sectors"]]
+    drive_size = int(raw["drive_size"])
+    bad = [
+        {
+            "offset": off,
+            "length": max(0, min(chunk_size, drive_size - off)),
+        }
+        for off in raw["bad_sectors"]
+    ]
     return {
         "ok": raw["ok"],
         "bad_sectors": bad,

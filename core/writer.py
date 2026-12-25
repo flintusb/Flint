@@ -283,7 +283,13 @@ class UsbWriter(QThread):
                     "share and retry"
                 )
         except Exception:
-            logger.debug("source/target check failed", exc_info=True)
+            logger.exception("source/target check failed")
+            return (
+                "could not determine which physical drive holds the "
+                "source image, so the target cannot be proven safe to "
+                "erase; move the image to a local drive or a network "
+                "share and retry"
+            )
         return None
 
     def _validate_before_partition(self) -> None:

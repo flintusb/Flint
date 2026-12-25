@@ -123,6 +123,7 @@ def _cmd_clone(opts: dict[str, object]) -> int:
         source_letters=source.get("letters") or [],
         target_letters=target.get("letters") or [],
         target_identity=_cli._identity_of(target),
+        source_identity=_cli._identity_of(source),
     )
     ok, message = _cli._run_worker(worker)
     from core.history import append_audited_history

@@ -56,6 +56,7 @@ class CloneWorker(QThread):
         cancel_event: Event | None = None,
         zero_tail: bool = True,
         target_identity: DriveIdentity | None = None,
+        source_identity: DriveIdentity | None = None,
     ) -> None:
         super().__init__()
         self.source_path = source_path
@@ -64,6 +65,7 @@ class CloneWorker(QThread):
         self.target_letters = target_letters or []
         self.cancel_event = cancel_event
         self.target_identity = target_identity
+        self.source_identity = source_identity
         # B08: zero-fill the target tail (source_size → capacity) so a larger
         # target does not keep a remnant of its previous contents.
         self.zero_tail = zero_tail
@@ -91,9 +93,17 @@ class CloneWorker(QThread):
         # B03: letterless source => nothing to FSCTL-lock, so the handle is
         # the lock (dwShareMode = 0).  With letters the volume locks taken by
         # run() do the locking and the handle stays shareable.
-        return open_drive(
+        handle = open_drive(
             self.source_path, write=False, exclusive=not self.source_letters
         )
+        try:
+            validate_handle(
+                handle, self.source_identity, operation="clone source"
+            )
+        except Exception:
+            kernel32().CloseHandle(handle)
+            raise
+        return handle
 
     def _open_target(self) -> Any:
         handle = open_drive(

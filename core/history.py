@@ -1114,19 +1114,23 @@ def flash_report(
     *,
     operation: str = "flash",
     drive_path: str | None = None,
+    iso_path: str | None = None,
 ) -> dict[str, Any]:
     """Build a history record.
 
     ``operation`` lets the caller label the record (``"flash"``, ``"wipe"``,
     ``"backup"``...) instead of post-assigning ``report["operation"]`` after
-    the dict is built.  ``drive_path`` records the physical device path so
+    the dict is built. ``drive_path`` records the physical device path so
     a stick that reports no serial can still be recognised later
-    (see ``core.fleet.was_recently_flashed``).
+    (see ``core.fleet.was_recently_flashed``). ``iso_path`` stores the full
+    source path so same-named images from different directories do not
+    collide in fleet skip history.
     """
     return {
         "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
         "operation": operation,
         "iso": iso_name,
+        "iso_path": iso_path,
         "drive": drive_model,
         "drive_serial": drive_serial,
         "physical_path": drive_path,

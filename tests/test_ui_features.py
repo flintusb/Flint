@@ -333,6 +333,20 @@ def test_plain_selection_path_is_the_source_path(qapp, tmp_path):
     assert zone.was_compressed is False
 
 
+def test_toggle_focus_is_applied_only_while_focused(qapp):
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtGui import QFocusEvent
+
+    from ui.widgets import ToggleSwitch
+
+    switch = ToggleSwitch()
+    qapp.sendEvent(switch, QFocusEvent(QEvent.Type.FocusIn))
+    assert switch._track.property("focused") is True
+
+    qapp.sendEvent(switch, QFocusEvent(QEvent.Type.FocusOut))
+    assert switch._track.property("focused") is False
+
+
 def test_hash_result_is_accepted_for_compressed_selection(qapp, tmp_path):
     """A digest computed on the extracted file must not be dropped by the
     stale-path guard (the archive stays the source, not the hash target)."""

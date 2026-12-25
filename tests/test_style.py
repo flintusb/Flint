@@ -130,21 +130,14 @@ def test_disabled_toggle_uses_explicit_colors_not_opacity():
 def test_disabled_pseudo_sits_on_final_compound():
     """Qt ignores pseudo-states on non-final selector compounds (they
     match unconditionally), so :disabled/:hover/:focus must sit on the
-    last compound of a rule. Comments are stripped first; the one known
-    shipped exception is allowlisted below."""
+    last compound of a rule. Comments are stripped first."""
     tpl = re.sub(r"/\*.*?\*/", "", style._QSS_TEMPLATE, flags=re.DOTALL)
-    allowlist = {
-        # Documented shipped behavior (comment in ui/style.py): Qt draws
-        # this muted border unconditionally today; "fixing" it would be a
-        # visual change, out of scope for this cleanup.
-        "QWidget#toggleSwitch:focus QLabel#toggleTrack",
-    }
     for rule in tpl.split("}"):
         if "{" not in rule:
             continue
         for sel in rule.split("{")[0].split(","):
             sel = sel.strip()
-            if not sel or sel in allowlist:
+            if not sel:
                 continue
             compounds = sel.split()
             for comp in compounds[:-1]:
@@ -153,6 +146,12 @@ def test_disabled_pseudo_sits_on_final_compound():
                         f"pseudo-state on non-final compound in {sel!r} "
                         f"(Qt matches it unconditionally)"
                     )
+
+
+def test_toggle_focus_style_uses_a_dynamic_property():
+    tpl = re.sub(r"/\*.*?\*/", "", style._QSS_TEMPLATE, flags=re.DOTALL)
+    assert 'QWidget#toggleTrack[focused="true"]' in tpl
+    assert "QWidget#toggleSwitch:focus QLabel#toggleTrack" not in tpl
 
 
 def test_build_style_themes_differ():

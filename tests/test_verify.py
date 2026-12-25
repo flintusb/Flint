@@ -466,6 +466,26 @@ def test_whole_drive_scan_reports_bad_sectors(tmp_path, monkeypatch):
     assert all("offset" in s and "length" in s for s in result["bad_sectors"])
 
 
+def test_whole_drive_scan_clamps_bad_tail_to_remaining_capacity(monkeypatch):
+    monkeypatch.setattr(
+        verify,
+        "verify_device",
+        lambda *args, **kwargs: {
+            "ok": False,
+            "bad_sectors": [12_288],
+            "digest": "",
+            "speed_mbps": 0.0,
+            "drive_size": 20_480,
+            "error": "",
+        },
+    )
+
+    result = verify.whole_drive_scan("unused", chunk_size=12_288)
+
+    assert result["bad_sectors"] == [{"offset": 12_288, "length": 8_192}]
+    assert verify.drive_health_summary(result).startswith("60.0000% healthy")
+
+
 def test_verify_device_scan_full_drive(tmp_path):
     _, device, payload = _write_pair(tmp_path, 300_000, seed=52)
     result = verify.verify_device(

@@ -507,6 +507,31 @@ def test_run_worker_emits_flint_progress_lines(monkeypatch, capsys):
     assert "FLINT" in err and "42.5MB/s ETA 0s" in err
 
 
+def test_run_worker_waits_for_thread_cleanup(capsys):
+    from PyQt6.QtCore import QCoreApplication, QThread, pyqtSignal
+
+    class _CleanupWorker(QThread):
+        progress = pyqtSignal(float)
+        done = pyqtSignal(bool, str)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.cleaned_up = False
+
+        def run(self) -> None:
+            self.done.emit(True, "")
+            self.msleep(25)
+            self.cleaned_up = True
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+    assert QCoreApplication.instance() is app
+    worker = _CleanupWorker()
+    assert cli._run_worker(worker) == (True, "")
+    assert worker.cleaned_up
+    assert not worker.isRunning()
+    capsys.readouterr()
+
+
 def test_verify_sha256_without_image_hashes_the_whole_drive(
     monkeypatch, capsys
 ):

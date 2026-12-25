@@ -29,6 +29,7 @@ from PyQt6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
     QEnterEvent,
+    QFocusEvent,
     QHideEvent,
     QKeyEvent,
     QMouseEvent,
@@ -1349,6 +1350,18 @@ class ToggleSwitch(QWidget):
             self.setChecked(not self._checked)
         else:
             super().keyPressEvent(event)
+
+    def focusInEvent(self, event: QFocusEvent | None) -> None:
+        assert event is not None
+        self._track.setProperty("focused", True)
+        _restyle(self._track)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent | None) -> None:
+        assert event is not None
+        self._track.setProperty("focused", False)
+        _restyle(self._track)
+        super().focusOutEvent(event)
 
 
 class ProgressArea(ChamferPanel):

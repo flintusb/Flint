@@ -22,6 +22,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from core.version import APP_VERSION
+
 
 @pytest.fixture(scope="module")
 def qapp():
@@ -160,7 +162,7 @@ def _make_controller(*, busy: bool = False):
         retire=lambda worker: calls["retired"].append(worker),
         is_busy=lambda: busy,
         friendly_error=lambda msg: f"friendly: {msg}",
-        app_version="2.1.11",
+        app_version=APP_VERSION,
     )
     return controller, calls
 

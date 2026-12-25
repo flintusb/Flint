@@ -170,6 +170,19 @@ def test_flash_report_records_the_physical_path():
     assert report["physical_path"] == r"\\.\PHYSICALDRIVE3"
 
 
+def test_flash_report_records_source_image_path():
+    report = h.flash_report(
+        "img.iso",
+        "Generic",
+        1.0,
+        True,
+        True,
+        iso_path=r"C:\images\img.iso",
+    )
+    assert report["iso"] == "img.iso"
+    assert report["iso_path"] == r"C:\images\img.iso"
+
+
 def test_flash_report_path_defaults_to_none():
     report = h.flash_report("img.iso", "Generic", 1.0, True, True)
     assert report["physical_path"] is None

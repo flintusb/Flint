@@ -184,7 +184,13 @@ def test_skip_flashed_drive_skipped(tmp_path, monkeypatch):
     d = _drive(serial="SN1")
     monkeypatch.setattr(
         "core.history.load_history",
-        lambda: [{"success": True, "drive_serial": "SN1", "iso": "ubuntu.iso", "timestamp": _stamp()}],
+        lambda: [{
+            "success": True,
+            "drive_serial": "SN1",
+            "iso": "ubuntu.iso",
+            "iso_path": img,
+            "timestamp": _stamp(),
+        }],
     )
     assert fleet.pick_candidate([d], session, skip_flashed=True) is None
 
@@ -262,7 +268,13 @@ def test_record_inside_the_window_still_skips(tmp_path, monkeypatch):
     d = _drive(serial="SN1")
     monkeypatch.setattr(
         "core.history.load_history",
-        lambda: [{"success": True, "drive_serial": "SN1", "iso": "ubuntu.iso", "timestamp": _stamp(days_ago=fleet.SKIP_FLASHED_WINDOW_DAYS - 1)}],
+        lambda: [{
+            "success": True,
+            "drive_serial": "SN1",
+            "iso": "ubuntu.iso",
+            "iso_path": img,
+            "timestamp": _stamp(days_ago=fleet.SKIP_FLASHED_WINDOW_DAYS - 1),
+        }],
     )
     assert fleet.pick_candidate([d], session, skip_flashed=True) is None
 
@@ -276,7 +288,13 @@ def test_skip_window_is_configurable(tmp_path, monkeypatch):
         session = fleet.FleetSession(images=[img])
         monkeypatch.setattr(
             "core.history.load_history",
-            lambda: [{"success": True, "drive_serial": "SN1", "iso": "ubuntu.iso", "timestamp": _stamp(days_ago=days)}],
+            lambda: [{
+                "success": True,
+                "drive_serial": "SN1",
+                "iso": "ubuntu.iso",
+                "iso_path": img,
+                "timestamp": _stamp(days_ago=days),
+            }],
         )
         return fleet.pick_candidate([d], session, skip_flashed=True)
 
@@ -292,7 +310,14 @@ def test_serial_less_drive_skipped_by_physical_path(tmp_path, monkeypatch):
     d = _drive(serial="")
     monkeypatch.setattr(
         "core.history.load_history",
-        lambda: [{"success": True, "drive_serial": None, "iso": "ubuntu.iso", "timestamp": _stamp(), "physical_path": r"\\.\PHYSICALDRIVE1"}],
+        lambda: [{
+            "success": True,
+            "drive_serial": None,
+            "iso": "ubuntu.iso",
+            "iso_path": img,
+            "timestamp": _stamp(),
+            "physical_path": r"\\.\PHYSICALDRIVE1",
+        }],
     )
     assert fleet.pick_candidate([d], session, skip_flashed=True) is None
 
@@ -354,6 +379,7 @@ def test_recorded_flash_recognises_a_serial_less_stick(
         True,
         True,
         drive_path=r"\\.\PHYSICALDRIVE1",
+        iso_path=str(tmp_path / "ubuntu.iso"),
     )
     history.save_history([entry])
 
@@ -370,3 +396,28 @@ def test_recorded_flash_recognises_a_serial_less_stick(
         )
         is False
     )
+
+
+def test_same_basename_from_another_path_is_not_considered_flashed(
+    tmp_path, monkeypatch
+):
+    first_dir = tmp_path / "first"
+    second_dir = tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first_image = _image(first_dir, "ubuntu.iso")
+    second_image = _image(second_dir, "ubuntu.iso")
+    drive = _drive(serial="SN1")
+    monkeypatch.setattr(
+        "core.history.load_history",
+        lambda: [{
+            "success": True,
+            "drive_serial": "SN1",
+            "iso": "ubuntu.iso",
+            "iso_path": first_image,
+            "timestamp": _stamp(),
+        }],
+    )
+
+    assert fleet.was_recently_flashed(drive, first_image)
+    assert not fleet.was_recently_flashed(drive, second_image)

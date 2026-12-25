@@ -1188,21 +1188,29 @@ class MainWindow(QMainWindow):
             if not self._drives:
                 if self._detector.last_error:
                     self._drive_name.setText("Drive detection failed")
-                    self._drive_sub.setText("Re-run as administrator")
+                    self._drive_sub.setText(
+                        "Check Windows device access"
+                        if self._is_elevated()
+                        else "Try running as administrator"
+                    )
                     self._target_change.setVisible(
                         self._is_elevated()
                     )
                     self._target_admin_btn.setVisible(
                         not self._is_elevated()
                     )
+                    self._target_detail.setText(
+                        "Flint could not enumerate connected drives; "
+                        "no drive list is available."
+                    )
                 else:
                     self._drive_name.setText("No drive detected")
                     self._drive_sub.setText("")
                     self._target_change.setVisible(True)
                     self._target_admin_btn.setVisible(False)
-                self._target_detail.setText(
-                    "No drive detected \u2014 plug in a USB drive"
-                )
+                    self._target_detail.setText(
+                        "No drive detected \u2014 plug in a USB drive"
+                    )
             else:
                 self._drive_name.setText("Choose a drive")
                 self._drive_sub.setText(
@@ -1215,11 +1223,27 @@ class MainWindow(QMainWindow):
                 )
                 self._target_change.setVisible(True)
                 self._target_admin_btn.setVisible(False)
-            self._subtitle.setText(
-                "No drive selected \u2014 click the drive card"
-            )
+            if not self._drives and self._detector.last_error:
+                self._subtitle.setText(
+                    "Drive detection failed \u2014 no drive list is available"
+                )
+            elif not self._drives:
+                self._subtitle.setText(
+                    "No drive detected \u2014 plug in a USB drive"
+                )
+            else:
+                self._subtitle.setText(
+                    "No drive selected \u2014 click the drive card"
+                )
             if hasattr(self, "_verify_target"):
-                self._verify_target.setText("Target: no drive selected")
+                if not self._drives and self._detector.last_error:
+                    self._verify_target.setText(
+                        "Target: unavailable \u2014 drive detection failed"
+                    )
+                elif not self._drives:
+                    self._verify_target.setText("Target: no drive detected")
+                else:
+                    self._verify_target.setText("Target: no drive selected")
         else:
             self._target_change.setText("Change")
             name = drive["model"] or drive["name"]
@@ -6400,6 +6424,7 @@ class MainWindow(QMainWindow):
             source_letters=current_source.get("letters") or [],
             target_letters=fresh_target.get("letters") or [],
             target_identity=DriveIdentity.from_drive(fresh_target),
+            source_identity=DriveIdentity.from_drive(current_source),
         )
         self._clone_worker = worker
         self._clone_source = current_source
@@ -6891,6 +6916,7 @@ class MainWindow(QMainWindow):
                 boot_status=boot_status,
                 avg_mbps=avg_mbps,
                 drive_path=target.get("physical_path"),
+                iso_path=image,
             )
             append_audited_history(report)
         self._set_last_report(report)

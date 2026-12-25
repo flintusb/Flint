@@ -272,6 +272,21 @@ def test_clone_refuses_a_swapped_target(monkeypatch):
     assert fake.closed == [6161]
 
 
+def test_clone_refuses_a_swapped_source(monkeypatch):
+    worker = clone_mod.CloneWorker(
+        EXPECTED.physical_path,
+        r"\\.\PHYSICALDRIVE4",
+        source_identity=EXPECTED,
+    )
+    monkeypatch.setattr(clone_mod, "open_drive", lambda *a, **k: 6262)
+    fake = _FakeKernel32()
+    monkeypatch.setattr(clone_mod, "kernel32", lambda: fake)
+    _patch_handle(monkeypatch, _same_handle(serial="SWAPPED"))
+    with pytest.raises(DriveIdentityError):
+        worker._open_source()
+    assert fake.closed == [6262]
+
+
 def test_backup_refuses_a_swapped_source(monkeypatch, tmp_path):
     worker = backup_mod.BackupWorker(
         EXPECTED.physical_path,

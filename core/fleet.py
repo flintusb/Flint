@@ -131,14 +131,17 @@ def was_recently_flashed(
     if window_hours is None:
         window_hours = SKIP_FLASHED_WINDOW_DAYS * 24
 
-    image_name = os.path.basename(image_path)
+    normalized_image_path = os.path.normcase(os.path.abspath(image_path))
     cutoff = datetime.now().astimezone() - timedelta(hours=window_hours)
 
     try:
         for entry in load_history():
             if not entry.get("success"):
                 continue
-            if entry.get("iso") != image_name:
+            entry_image_path = entry.get("iso_path")
+            if not entry_image_path or os.path.normcase(
+                os.path.abspath(str(entry_image_path))
+            ) != normalized_image_path:
                 continue
             if serial:
                 if (entry.get("drive_serial") or "") != serial:
