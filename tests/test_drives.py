@@ -741,6 +741,9 @@ def _set_extents(monkeypatch, extents):
     monkeypatch.setattr(
         drives.DriveDetector, "_disk_extents_for_letter", staticmethod(_lookup)
     )
+    monkeypatch.setattr(
+        drives, "_disk_stack_is_virtual_or_spaces", lambda extents: False
+    )
     # Deterministic "local drive" classification; the remote case is
     # overridden per test.
     monkeypatch.setattr(drives, "_drive_is_remote", lambda letter: False)
@@ -774,6 +777,34 @@ def test_disk_relation_unknown_local_mapping(monkeypatch):
     from core import drives
 
     _set_extents(monkeypatch, None)
+
+    assert (
+        drives.disk_relation(r"D:\x.iso", _TARGET)
+        is drives.DiskRelation.UNKNOWN
+    )
+
+
+def test_disk_relation_virtual_backing_is_unknown(monkeypatch):
+    from core import drives
+
+    _set_extents(monkeypatch, [_TARGET])
+    monkeypatch.setattr(
+        drives, "_disk_stack_is_virtual_or_spaces", lambda extents: True
+    )
+
+    assert (
+        drives.disk_relation(r"D:\x.iso", _TARGET)
+        is drives.DiskRelation.UNKNOWN
+    )
+
+
+def test_disk_relation_virtual_mapping_query_failure_is_unknown(monkeypatch):
+    from core import drives
+
+    _set_extents(monkeypatch, [_TARGET])
+    monkeypatch.setattr(
+        drives, "_disk_stack_is_virtual_or_spaces", lambda extents: None
+    )
 
     assert (
         drives.disk_relation(r"D:\x.iso", _TARGET)

@@ -650,6 +650,57 @@ def _drive_is_remote(letter: str) -> bool | None:
     return None
 
 
+def _disk_stack_is_virtual_or_spaces(extents: list[str]) -> bool | None:
+    """Whether source extents are backed by virtual or Storage Spaces disks.
+
+    ``True`` means the backing stack is virtual and cannot be safely mapped
+    to host physical disks. ``False`` means the extents were proven ordinary
+    physical disks. ``None`` means the WMI mapping could not be completed.
+    """
+    if not extents:
+        return None
+
+    def _query() -> bool | None:
+        conn = wmi.WMI()
+        disks = conn.Win32_DiskDrive()
+        wanted = {extent.casefold() for extent in extents}
+        matched = False
+        for disk in disks:
+            device_id = str(getattr(disk, "DeviceID", "") or "")
+            if device_id.casefold() not in wanted:
+                continue
+            matched = True
+            bus_type = getattr(disk, "BusType", None)
+            if isinstance(bus_type, (int, str)):
+                try:
+                    bus_number = int(bus_type)
+                except (TypeError, ValueError):
+                    bus_number = -1
+                if bus_number in (15, 17, 22):
+                    return True
+            text = " ".join(
+                str(getattr(disk, field, "") or "")
+                for field in ("Model", "Caption", "PNPDeviceID", "InterfaceType")
+            ).casefold()
+            if any(
+                marker in text
+                for marker in (
+                    "virtual",
+                    "storage spaces",
+                    "microsoft storage",
+                    "vhd",
+                )
+            ):
+                return True
+        return False if matched else None
+
+    try:
+        return _run_wmi(_query)
+    except Exception:
+        logger.exception("failed to identify virtual or Storage Spaces backing")
+        return None
+
+
 def disk_relation(image_path: str, target_path: str) -> DiskRelation:
     """Where *image_path* lives relative to the target physical drive.
 
@@ -678,6 +729,12 @@ def disk_relation(image_path: str, target_path: str) -> DiskRelation:
     except Exception:
         return DiskRelation.UNKNOWN
     if extents is None:
+        return DiskRelation.UNKNOWN
+    try:
+        virtual_backing = _disk_stack_is_virtual_or_spaces(extents)
+    except Exception:
+        return DiskRelation.UNKNOWN
+    if virtual_backing is not False:
         return DiskRelation.UNKNOWN
     target_key = target.casefold()
     if any(extent.casefold() == target_key for extent in extents):
