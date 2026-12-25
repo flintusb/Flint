@@ -1,4 +1,5 @@
 import ctypes
+import logging
 import re
 from ctypes import wintypes
 from typing import Any
@@ -10,6 +11,7 @@ _GUID_DEVCLASS_DISKDRIVE = (
 _DIGCF_PRESENT = 0x00000002
 _SPDRP_PHYSICAL_DEVICE_OBJECT_NAME = 14
 _CR_SUCCESS = 0
+logger = logging.getLogger("flint")
 
 # Failures that usually mean Windows has not finished re-enumerating the
 # device - which happens right after a write rewrites the partition table -
@@ -66,12 +68,71 @@ def _prep_setupapi() -> tuple[Any, Any]:
     ]
     setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
     setupapi.SetupDiDestroyDeviceInfoList.argtypes = [wintypes.HANDLE]
+    cfgmgr.CM_Locate_DevNodeW.restype = wintypes.DWORD
+    cfgmgr.CM_Locate_DevNodeW.argtypes = [
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPCWSTR, wintypes.DWORD,
+    ]
     cfgmgr.CM_Request_Device_EjectW.restype = wintypes.DWORD
     cfgmgr.CM_Request_Device_EjectW.argtypes = [
         wintypes.DWORD, ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD,
         wintypes.DWORD,
     ]
     return setupapi, cfgmgr
+
+
+def _device_instance_id(target_index: int) -> str | None:
+    """Resolve the PnP instance ID for a physical-drive number.
+
+    The device object's name is not consistently ``HarddiskN\\DRN`` on
+    Windows; some USB devices expose an opaque ``\\Device\\000000xx`` name.
+    WMI's disk index and PnP instance ID provide the stable association.
+    """
+    from core import drives
+
+    def _query() -> str | None:
+        import wmi
+
+        conn = wmi.WMI()
+        expected = rf"\\.\PHYSICALDRIVE{target_index}".casefold()
+        for disk in conn.Win32_DiskDrive():
+            path = str(getattr(disk, "DeviceID", "") or "")
+            try:
+                index = int(disk.Index)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if index != target_index or path.casefold() != expected:
+                continue
+            instance_id = str(getattr(disk, "PNPDeviceID", "") or "").strip()
+            return instance_id or None
+        return None
+
+    try:
+        return drives._run_wmi(_query)
+    except Exception:
+        logger.exception("could not resolve PnP identity for physical drive %s", target_index)
+        return None
+
+
+def _request_eject(cfgmgr: Any, devinst: int) -> tuple[bool, str]:
+    name_buf = ctypes.create_unicode_buffer(512)
+    config_ret = cfgmgr.CM_Request_Device_EjectW(
+        devinst,
+        None,
+        name_buf,
+        len(name_buf),
+        0,
+    )
+    if config_ret == _CR_SUCCESS:
+        return True, "ejected"
+    messages = {
+        0x16: "device in use — close programs accessing the drive",
+        0x17: "access denied — Windows refused the eject request",
+        0x0D: "device not found",
+        0x0E: "invalid device",
+    }
+    return False, messages.get(
+        config_ret, f"eject failed (error 0x{config_ret:X})"
+    )
 
 
 def eject_drive(drive_path: str) -> tuple[bool, str]:
@@ -87,6 +148,17 @@ def eject_drive(drive_path: str) -> tuple[bool, str]:
     target_index = int(number)
 
     setupapi, cfgmgr = _prep_setupapi()
+    instance_id = _device_instance_id(target_index)
+    if instance_id:
+        devinst = wintypes.DWORD()
+        locate_ret = cfgmgr.CM_Locate_DevNodeW(
+            ctypes.byref(devinst),
+            instance_id,
+            0,
+        )
+        if locate_ret == _CR_SUCCESS:
+            return _request_eject(cfgmgr, devinst.value)
+
     class_guid = _guid_bytes(_GUID_DEVCLASS_DISKDRIVE)
     device_set = setupapi.SetupDiGetClassDevsW(
         ctypes.byref(class_guid),
@@ -125,26 +197,7 @@ def eject_drive(drive_path: str) -> tuple[bool, str]:
             if not parsed or int(parsed.group(1)) != target_index:
                 continue
 
-            name_buf = ctypes.create_unicode_buffer(512)
-            config_ret = cfgmgr.CM_Request_Device_EjectW(
-                data.DevInst,
-                None,
-                name_buf,
-                len(name_buf),
-                0,
-            )
-            if config_ret == _CR_SUCCESS:
-                return True, "ejected"
-            _CR_MESSAGES = {
-                0x16: "device in use — close programs accessing the drive",
-                0x17: "access denied — run as administrator",
-                0x0D: "device not found",
-                0x0E: "invalid device",
-            }
-            msg = _CR_MESSAGES.get(
-                config_ret, f"eject failed (error 0x{config_ret:X})"
-            )
-            return False, msg
+            return _request_eject(cfgmgr, data.DevInst)
         return False, "drive not found in device list"
     finally:
         setupapi.SetupDiDestroyDeviceInfoList(device_set)

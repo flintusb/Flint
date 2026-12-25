@@ -86,12 +86,24 @@ class _FakeSetupApi:
 
 
 class _FakeCfgmgr:
-    """Records CM_Request_Device_EjectW calls and returns a chosen CM code."""
+    """Records device lookup/eject calls and returns chosen CM codes."""
 
-    def __init__(self, ret=0):
+    def __init__(self, ret=0, locate_ret=0, devinst=11):
         self.ret = ret
+        self.locate_ret = locate_ret
+        self.devinst = devinst
         self.calls = []
+        self.locate_calls = []
+        self.CM_Locate_DevNodeW = _FakeFunc(self._locate)
         self.CM_Request_Device_EjectW = _FakeFunc(self._eject)
+
+    def _locate(self, devinst_ptr, instance_id, flags):
+        self.locate_calls.append((instance_id, flags))
+        if self.locate_ret == 0:
+            ctypes.cast(
+                devinst_ptr, ctypes.POINTER(wintypes.DWORD)
+            ).contents.value = self.devinst
+        return self.locate_ret
 
     def _eject(self, devinst, veto, name_buf, name_size, flags):
         self.calls.append(
@@ -117,12 +129,16 @@ def _install(monkeypatch, setupapi, cfgmgr):
 @pytest.fixture()
 def api(monkeypatch):
     """Install a fake SetupAPI/CfgMgr32 pair; returns both for assertions."""
+    monkeypatch.setattr(eject, "_device_instance_id", lambda _index: None)
 
-    def install(*entries, ret=0, handle=1, property_failures=0):
+    def install(
+        *entries, ret=0, handle=1, property_failures=0,
+        locate_ret=0, devinst=11,
+    ):
         setupapi = _FakeSetupApi(
             entries, handle=handle, property_failures=property_failures
         )
-        cfgmgr = _FakeCfgmgr(ret)
+        cfgmgr = _FakeCfgmgr(ret, locate_ret, devinst)
         _install(monkeypatch, setupapi, cfgmgr)
         return setupapi, cfgmgr
 
@@ -257,6 +273,44 @@ def test_eject_success_targets_the_matching_disk(api):
     assert setupapi.destroyed == [setupapi.handle]
 
 
+def test_eject_uses_wmi_pnp_identity_when_device_object_name_is_opaque(
+    api, monkeypatch
+):
+    setupapi, cfgmgr = api()
+    instance_id = r"USBSTOR\DISK&VEN_HP&PROD_V220W\AA08000000012551&0"
+    monkeypatch.setattr(
+        eject, "_device_instance_id", lambda index: instance_id
+    )
+
+    assert eject.eject_drive(r"\\.\PHYSICALDRIVE2") == (True, "ejected")
+    assert cfgmgr.locate_calls == [(instance_id, 0)]
+    assert cfgmgr.calls[0]["devinst"] == cfgmgr.devinst
+    assert setupapi.enum_calls == 0
+
+
+def test_device_instance_id_matches_physical_index_and_path(monkeypatch):
+    from core import drives
+
+    conn = types.SimpleNamespace(
+        Win32_DiskDrive=lambda: [
+            types.SimpleNamespace(
+                Index=7,
+                DeviceID=r"\\.\PHYSICALDRIVE7",
+                PNPDeviceID="wrong-device",
+            ),
+            types.SimpleNamespace(
+                Index=2,
+                DeviceID=r"\\.\PHYSICALDRIVE2",
+                PNPDeviceID="expected-device",
+            ),
+        ]
+    )
+    monkeypatch.setattr(drives.wmi, "WMI", lambda: conn)
+    monkeypatch.setattr(drives, "_run_wmi", lambda operation: operation())
+
+    assert eject._device_instance_id(2) == "expected-device"
+
+
 def test_eject_accepts_lowercase_and_leading_zeros(api):
     _, cfgmgr = api((5, r"\Device\Harddisk7\DR7"))
     assert eject.eject_drive(r"\\.\physicaldrive007") == (True, "ejected")
@@ -353,7 +407,7 @@ def test_eject_reports_a_drive_missing_from_the_device_list(api):
     "code,message",
     [
         (0x16, "device in use \u2014 close programs accessing the drive"),
-        (0x17, "access denied \u2014 run as administrator"),
+        (0x17, "access denied \u2014 Windows refused the eject request"),
         (0x0D, "device not found"),
         (0x0E, "invalid device"),
         (0x99, "eject failed (error 0x99)"),
