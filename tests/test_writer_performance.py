@@ -9,7 +9,9 @@ import ctypes
 import logging
 import math
 import os
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -1032,6 +1034,55 @@ def test_writer_cancel_inside_write_retry_reports_cancelled(tmp_path, monkeypatc
     reloaded = jobs.load_manifest(w.manifest_path)
     assert reloaded.state == "resumable"
     assert reloaded.error == "write cancelled"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows COM/WMI")
+def test_cancelled_writer_releases_com_objects_before_process_shutdown():
+    script = textwrap.dedent(
+        """
+        import time
+        from PyQt6.QtCore import QCoreApplication
+        from core.writer import UsbWriter
+
+        app = QCoreApplication([])
+
+        class ProbeWriter(UsbWriter):
+            def _source_on_target_problem(self):
+                super()._source_on_target_problem()
+                return None
+
+            def _run_inner(self):
+                self.progress.emit(0.1)
+                time.sleep(0.2)
+
+        worker = ProbeWriter(
+            r"C:\\\\Windows\\\\win.ini",
+            r"\\\\\\\\.\\\\PHYSICALDRIVE2",
+            write_mode="dd",
+        )
+        results = []
+        worker.progress.connect(lambda _pct: worker.cancel())
+        worker.done.connect(
+            lambda ok, message: (results.append((ok, message)), app.quit())
+        )
+        worker.start()
+        app.exec()
+        worker.wait()
+        print("result=", results)
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "result= [(False, 'cancelled')]" in result.stdout
+    assert "Win32 exception occurred releasing IUnknown" not in result.stderr
 
 
 def test_wipe_cancel_inside_write_retry_reports_cancelled(monkeypatch):

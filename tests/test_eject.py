@@ -88,13 +88,25 @@ class _FakeSetupApi:
 class _FakeCfgmgr:
     """Records device lookup/eject calls and returns chosen CM codes."""
 
-    def __init__(self, ret=0, locate_ret=0, devinst=11):
+    def __init__(
+        self, ret=0, locate_ret=0, devinst=11, parent_devinst=None,
+        parent_service="", eject_returns=None,
+    ):
         self.ret = ret
         self.locate_ret = locate_ret
         self.devinst = devinst
+        self.parent_devinst = parent_devinst
+        self.parent_service = parent_service
+        self.eject_returns = list(eject_returns or [])
         self.calls = []
         self.locate_calls = []
+        self.parent_calls = []
+        self.property_calls = []
         self.CM_Locate_DevNodeW = _FakeFunc(self._locate)
+        self.CM_Get_Parent = _FakeFunc(self._get_parent)
+        self.CM_Get_DevNode_Registry_PropertyW = _FakeFunc(
+            self._get_registry_property
+        )
         self.CM_Request_Device_EjectW = _FakeFunc(self._eject)
 
     def _locate(self, devinst_ptr, instance_id, flags):
@@ -105,6 +117,33 @@ class _FakeCfgmgr:
             ).contents.value = self.devinst
         return self.locate_ret
 
+    def _get_parent(self, parent_ptr, devinst, flags):
+        self.parent_calls.append((devinst, flags))
+        if self.parent_devinst is None:
+            return 0x0D
+        ctypes.cast(
+            parent_ptr, ctypes.POINTER(wintypes.DWORD)
+        ).contents.value = self.parent_devinst
+        return 0
+
+    def _get_registry_property(
+        self, devinst, prop, reg_type_ptr, buffer_ptr, size_ptr, flags
+    ):
+        self.property_calls.append((devinst, prop, flags))
+        if devinst != self.parent_devinst or not self.parent_service:
+            return 0x0D
+        ctypes.cast(
+            reg_type_ptr, ctypes.POINTER(wintypes.DWORD)
+        ).contents.value = 1
+        buffer = ctypes.cast(
+            buffer_ptr, ctypes.POINTER(ctypes.c_wchar * 256)
+        ).contents
+        buffer.value = self.parent_service
+        ctypes.cast(
+            size_ptr, ctypes.POINTER(wintypes.DWORD)
+        ).contents.value = len(self.parent_service) + 1
+        return 0
+
     def _eject(self, devinst, veto, name_buf, name_size, flags):
         self.calls.append(
             {
@@ -114,6 +153,8 @@ class _FakeCfgmgr:
                 "flags": flags,
             }
         )
+        if self.eject_returns:
+            return self.eject_returns.pop(0)
         return self.ret
 
 
@@ -133,12 +174,20 @@ def api(monkeypatch):
 
     def install(
         *entries, ret=0, handle=1, property_failures=0,
-        locate_ret=0, devinst=11,
+        locate_ret=0, devinst=11, parent_devinst=None,
+        parent_service="", eject_returns=None,
     ):
         setupapi = _FakeSetupApi(
             entries, handle=handle, property_failures=property_failures
         )
-        cfgmgr = _FakeCfgmgr(ret, locate_ret, devinst)
+        cfgmgr = _FakeCfgmgr(
+            ret,
+            locate_ret,
+            devinst,
+            parent_devinst,
+            parent_service,
+            eject_returns,
+        )
         _install(monkeypatch, setupapi, cfgmgr)
         return setupapi, cfgmgr
 
@@ -285,6 +334,50 @@ def test_eject_uses_wmi_pnp_identity_when_device_object_name_is_opaque(
     assert eject.eject_drive(r"\\.\PHYSICALDRIVE2") == (True, "ejected")
     assert cfgmgr.locate_calls == [(instance_id, 0)]
     assert cfgmgr.calls[0]["devinst"] == cfgmgr.devinst
+    assert setupapi.enum_calls == 0
+
+
+def test_eject_retries_usb_storage_parent_after_child_access_denied(
+    api, monkeypatch
+):
+    setupapi, cfgmgr = api(
+        devinst=11,
+        parent_devinst=22,
+        parent_service="USBSTOR",
+        eject_returns=[0x17, 0],
+    )
+    instance_id = r"USBSTOR\DISK&VEN_HP&PROD_V220W\AA08000000012551&0"
+    monkeypatch.setattr(
+        eject, "_device_instance_id", lambda _index: instance_id
+    )
+
+    assert eject.eject_drive(r"\\.\PHYSICALDRIVE2") == (True, "ejected")
+    assert [call["devinst"] for call in cfgmgr.calls] == [11, 22]
+    assert cfgmgr.parent_calls == [(11, 0)]
+    assert cfgmgr.property_calls == [(22, eject._CM_DRP_SERVICE, 0)]
+    assert setupapi.enum_calls == 0
+
+
+def test_eject_does_not_retry_non_storage_parent_after_access_denied(
+    api, monkeypatch
+):
+    setupapi, cfgmgr = api(
+        devinst=11,
+        parent_devinst=22,
+        parent_service="USBHUB3",
+        ret=0x17,
+    )
+    instance_id = r"USBSTOR\DISK&VEN_HP&PROD_V220W\AA08000000012551&0"
+    monkeypatch.setattr(
+        eject, "_device_instance_id", lambda _index: instance_id
+    )
+
+    assert eject.eject_drive(r"\\.\PHYSICALDRIVE2") == (
+        False,
+        "access denied — Windows refused the eject request",
+    )
+    assert [call["devinst"] for call in cfgmgr.calls] == [11]
+    assert cfgmgr.property_calls == [(22, eject._CM_DRP_SERVICE, 0)]
     assert setupapi.enum_calls == 0
 
 

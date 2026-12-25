@@ -10,6 +10,7 @@ _GUID_DEVCLASS_DISKDRIVE = (
 )
 _DIGCF_PRESENT = 0x00000002
 _SPDRP_PHYSICAL_DEVICE_OBJECT_NAME = 14
+_CM_DRP_SERVICE = 0x00000004
 _CR_SUCCESS = 0
 logger = logging.getLogger("flint")
 
@@ -72,6 +73,19 @@ def _prep_setupapi() -> tuple[Any, Any]:
     cfgmgr.CM_Locate_DevNodeW.argtypes = [
         ctypes.POINTER(wintypes.DWORD), wintypes.LPCWSTR, wintypes.DWORD,
     ]
+    cfgmgr.CM_Get_Parent.restype = wintypes.DWORD
+    cfgmgr.CM_Get_Parent.argtypes = [
+        ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, wintypes.DWORD,
+    ]
+    cfgmgr.CM_Get_DevNode_Registry_PropertyW.restype = wintypes.DWORD
+    cfgmgr.CM_Get_DevNode_Registry_PropertyW.argtypes = [
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.DWORD,
+    ]
     cfgmgr.CM_Request_Device_EjectW.restype = wintypes.DWORD
     cfgmgr.CM_Request_Device_EjectW.argtypes = [
         wintypes.DWORD, ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD,
@@ -113,7 +127,32 @@ def _device_instance_id(target_index: int) -> str | None:
         return None
 
 
-def _request_eject(cfgmgr: Any, devinst: int) -> tuple[bool, str]:
+def _usb_storage_parent(cfgmgr: Any, devinst: int) -> int | None:
+    parent = wintypes.DWORD()
+    if cfgmgr.CM_Get_Parent(ctypes.byref(parent), devinst, 0) != _CR_SUCCESS:
+        return None
+
+    service = ctypes.create_unicode_buffer(256)
+    service_type = wintypes.DWORD()
+    size = wintypes.DWORD(ctypes.sizeof(service))
+    result = cfgmgr.CM_Get_DevNode_Registry_PropertyW(
+        parent.value,
+        _CM_DRP_SERVICE,
+        ctypes.byref(service_type),
+        ctypes.byref(service),
+        ctypes.byref(size),
+        0,
+    )
+    if result != _CR_SUCCESS or service_type.value != 1:
+        return None
+    if service.value.casefold() not in {"usbstor", "uaspstor"}:
+        return None
+    return parent.value
+
+
+def _request_eject(
+    cfgmgr: Any, devinst: int, try_storage_parent: bool = True
+) -> tuple[bool, str]:
     name_buf = ctypes.create_unicode_buffer(512)
     config_ret = cfgmgr.CM_Request_Device_EjectW(
         devinst,
@@ -124,6 +163,10 @@ def _request_eject(cfgmgr: Any, devinst: int) -> tuple[bool, str]:
     )
     if config_ret == _CR_SUCCESS:
         return True, "ejected"
+    if config_ret == 0x17 and try_storage_parent:
+        parent = _usb_storage_parent(cfgmgr, devinst)
+        if parent is not None:
+            return _request_eject(cfgmgr, parent, try_storage_parent=False)
     messages = {
         0x16: "device in use — close programs accessing the drive",
         0x17: "access denied — Windows refused the eject request",

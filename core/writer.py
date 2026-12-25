@@ -10,7 +10,7 @@ from typing import Any
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from core import diskpart, jobs, persistence
+from core import diskpart, drives, jobs, persistence
 from core import iso as iso_mod
 from core import verify as verify_mod
 from core.deviceio import (
@@ -268,16 +268,14 @@ class UsbWriter(QThread):
         elsewhere and are allowed.
         """
         try:
-            from core.drives import DiskRelation, disk_relation
-
-            relation = disk_relation(self.iso_path, self.drive_path)
-            if relation is DiskRelation.SAME_DISK:
+            relation = drives.disk_relation(self.iso_path, self.drive_path)
+            if relation is drives.DiskRelation.SAME_DISK:
                 return (
                     "the source image is stored on the target drive and "
                     "would be erased before it could be read; copy the "
                     "image to another location first"
                 )
-            if relation is DiskRelation.UNKNOWN:
+            if relation is drives.DiskRelation.UNKNOWN:
                 return (
                     "could not determine which physical drive holds the "
                     "source image, so the target cannot be proven safe to "
