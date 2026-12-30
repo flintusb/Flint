@@ -4099,12 +4099,13 @@ class MainWindow(QMainWindow):
         return drive_capacity(drive)
 
     def _refuse_if_system_disk(self, drive: dict[str, Any] | None) -> bool:
-        """B02: final system-disk re-check before a destructive start.
+        """B02: final system-disk re-check before a drive operation starts.
 
         The detector already excludes the OS disk; this runs a fresh
         check at the moment an operation is about to start. Identification
-        failure (``None``) refuses to proceed — never write on a guess.
-        Returns True when the operation must not continue.
+        failure (``None``) refuses to proceed — never touch a disk on a
+        guess. Covers destructive writes as well as volume-locking reads
+        such as backup. Returns True when the operation must not continue.
         """
         if not drive:
             return False
@@ -4119,7 +4120,7 @@ class MainWindow(QMainWindow):
                 "cancelled"
             )
         elif drive.get("physical_path", "") in system_paths:
-            message = "Refusing to write to the system disk"
+            message = "Refusing to operate on the system disk"
         else:
             return False
         self._progress.set_error(message)
@@ -6266,6 +6267,8 @@ class MainWindow(QMainWindow):
             self._progress.set_error(
                 "Drive changed or disconnected \u2014 refresh and re-pick"
             )
+            return
+        if self._refuse_if_system_disk(current):
             return
         drive_path = self._drive_path_for(current)
         if not drive_path:

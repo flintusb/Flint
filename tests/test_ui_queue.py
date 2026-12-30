@@ -180,7 +180,7 @@ def test_refuse_if_system_disk_guard(qapp, tmp_path, monkeypatch):
             lambda self: {FAKE["physical_path"]},
         )
         assert w._refuse_if_system_disk(drive) is True
-        assert w._progress._error.text() == "Refusing to write to the system disk"
+        assert w._progress._error.text() == "Refusing to operate on the system disk"
 
         monkeypatch.setattr(
             window_mod.DriveDetector,
@@ -212,6 +212,39 @@ def test_flash_start_refused_by_system_disk_guard(qapp, tmp_path, monkeypatch):
         w._on_flash_clicked()
         assert not prompts, "a refused start must never reach the confirm"
         assert not w._writing
+        assert "system disk" in w._progress._error.text().lower()
+    finally:
+        w._shutdown()
+
+
+def test_backup_start_refused_by_system_disk_guard(qapp, tmp_path, monkeypatch):
+    from ui import window as window_mod
+
+    w = _make_window(qapp, tmp_path)
+    prompts: list[dict] = []
+    workers: list[object] = []
+    try:
+        drive = dict(FAKE)
+        w._drives = [drive]
+        w._current_drive = drive
+        monkeypatch.setattr(
+            window_mod.DriveDetector,
+            "_system_disk_paths",
+            lambda self: {FAKE["physical_path"]},
+        )
+        monkeypatch.setattr(
+            "ui.window.dialogs.confirm",
+            lambda parent, **kw: prompts.append(kw) or True,
+        )
+        monkeypatch.setattr(
+            window_mod,
+            "BackupWorker",
+            lambda *args, **kwargs: workers.append(args) or object(),
+        )
+        w._on_backup_clicked()
+        assert not prompts, "a refused start must never reach the confirm"
+        assert not workers, "a refused backup must never start a worker"
+        assert w._backup_worker is None
         assert "system disk" in w._progress._error.text().lower()
     finally:
         w._shutdown()

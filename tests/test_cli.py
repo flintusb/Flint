@@ -1747,6 +1747,28 @@ def test_flash_check_fake_proceeds_with_yes(tmp_path, monkeypatch, capsys):
     assert "RESULT ok" in captured.out
 
 
+def test_backup_refuses_system_disk(tmp_path, monkeypatch, capsys):
+    """Backing up the OS disk locks/unmounts its volumes — refuse like flash."""
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    from core import drives
+
+    monkeypatch.setattr(
+        drives,
+        "DriveDetector",
+        lambda: _FakeDetector({r"\\.\PHYSICALDRIVE3"}),
+    )
+    started: list[object] = []
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: started.append(worker) or (True, "")
+    )
+
+    rc = cli._cmd_backup({"drive": "E", "out": str(tmp_path / "b.img")})
+
+    assert rc == cli.EXIT_USAGE
+    assert "system disk" in capsys.readouterr().out
+    assert started == []
+
+
 def test_backup_without_confirm_runs(tmp_path, monkeypatch, capsys):
     """Regression: plain ``backup`` runs (no ``--confirm``) used to crash
     with NameError because ``issue`` was only assigned in the confirm

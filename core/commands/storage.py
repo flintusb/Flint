@@ -20,6 +20,13 @@ def _cmd_backup(opts: dict[str, object]) -> int:
     missing = _cli._missing(opts, "out", "file")
     if missing:
         return _cli._result("fail", missing, _cli.EXIT_USAGE)
+    if _cli._is_system_disk(drive):
+        return _cli._result(
+            "fail",
+            "refusing to back up the system disk (the OS is running from "
+            "this drive)",
+            _cli.EXIT_USAGE,
+        )
     out = str(opts.get("out", ""))
     confirm = str(opts.get("confirm", "")) if opts.get("confirm") else None
     if confirm and bool(opts.get("yes")):
