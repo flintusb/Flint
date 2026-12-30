@@ -1,9 +1,8 @@
 """Typed confirmation for destructive GUI operations.
 
 Flashing is confirmed once with the full target identity. Wipe and clone
-keep the stronger typed-serial challenge. The expected serial is never
-rendered in that prompt: the user has to read it from the drive card,
-the picker or the preceding confirmation and type the whole value back.
+keep the stronger typed-serial challenge. The prompt shows the full serial
+so the user can read it while typing the value back.
 """
 
 import inspect
@@ -84,12 +83,11 @@ def test_cancelled_prompt_prevents_operation(monkeypatch):
     assert _confirm() is False
 
 
-def test_expected_serial_never_appears_in_the_prompt(monkeypatch):
+def test_full_serial_appears_in_the_prompt(monkeypatch):
     captured = _answer(monkeypatch, SERIAL)
     assert _confirm(iso_path=r"C:\images\ubuntu.iso") is True
-    assert SERIAL not in captured["message"]
+    assert SERIAL in captured["message"]
     assert SERIAL not in captured["placeholder"]
-    assert SERIAL[-4:] not in captured["message"]
 
 
 def test_prompt_identifies_the_selected_drive(monkeypatch):

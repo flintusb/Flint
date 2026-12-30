@@ -1436,12 +1436,10 @@ class MainWindow(QMainWindow):
 
         Flashing is confirmed once by its own warning dialog; this extra
         challenge is reserved for operations that destroy a drive outside
-        the normal flash workflow. The drive's complete serial number must
-        be typed (the model/name when the hardware reports no serial). The
-        expected value is deliberately never rendered in the prompt: it is
-        shown on the drive card, in the drive picker and in the preceding
-        confirmation, so confirmation requires reading the actual target
-        instead of copying the answer out of the dialog.
+        the normal flash workflow. The drive's complete serial number is
+        shown in the prompt and must be typed back (the model/name when the
+        hardware reports no serial). The modal blocks the rest of the UI,
+        so the expected value has to be visible inside the dialog itself.
 
         Returns True only for a non-blank, exact (case-insensitive) match;
         cancellation and blank input return False.
@@ -1479,6 +1477,8 @@ class MainWindow(QMainWindow):
             f"Capacity: {size}",
             f"Drive letters: {letter_label}",
         ]
+        if serial:
+            lines.append(f"Full drive serial: {serial}")
         if drive.get("physical_path"):
             lines.append(f"Device: {drive['physical_path']}")
         if iso_path:
@@ -1488,11 +1488,6 @@ class MainWindow(QMainWindow):
             f"Type the {requested} to confirm.",
             "The entire drive is erased. This cannot be undone.",
         ]
-        if serial:
-            lines.append(
-                "The serial is shown on the drive card and in the drive "
-                "picker."
-            )
 
         text, ok = dialogs.input_text(
             self,
