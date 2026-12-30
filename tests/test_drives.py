@@ -97,45 +97,29 @@ def _set_letter_map(monkeypatch, mapping: dict[str, str | None]) -> None:
     )
 
 
-def _set_disk_usage(monkeypatch, total: int) -> None:
-    monkeypatch.setattr(
-        drives.shutil,
-        "disk_usage",
-        lambda mountpoint: types.SimpleNamespace(total=total),
-    )
+def _patch_disk_identity(
+    monkeypatch,
+    *,
+    size: int = 0,
+    serial: str = "",
+    fail: bool = False,
+    reported_path: str | None = None,
+):
+    """Stub the physical-handle identity query so no real disk is opened."""
+    calls: list[str] = []
 
-
-def _patch_size_ioctl(monkeypatch, *, size: int = 0, fail: bool = False):
-    """Mock core.deviceio's open_drive/drive_size so no real disk is opened.
-
-    Simpler than faking kernel32: the drive-size IOCTL uses a different
-    struct than the letter-mapping fake above.
-    """
-    from core import deviceio
-
-    opened: list[str] = []
-    write_flags: list[bool] = []
-    closed: list[int] = []
-
-    def fake_open(path, *, write, flags=0, exclusive=False):
-        opened.append(path)
-        write_flags.append(write)
-        return 0x1234
-
-    def fake_drive_size(handle):
+    def fake(path: str):
+        calls.append(path)
         if fail:
-            raise OSError("could not determine drive size")
-        return size
+            raise OSError("access denied")
+        return drives.DriveIdentity(
+            physical_path=reported_path or path,
+            serial=serial,
+            size_bytes=size,
+        )
 
-    fake_k32 = types.SimpleNamespace(
-        CloseHandle=lambda handle: closed.append(handle) or 1
-    )
-    monkeypatch.setattr(deviceio, "open_drive", fake_open)
-    monkeypatch.setattr(deviceio, "drive_size", fake_drive_size)
-    monkeypatch.setattr(deviceio, "kernel32", lambda: fake_k32)
-    return types.SimpleNamespace(
-        opened=opened, write_flags=write_flags, closed=closed
-    )
+    monkeypatch.setattr(drives, "disk_identity", fake)
+    return calls
 
 
 def _set_system_drive(monkeypatch, value: str) -> None:
@@ -185,22 +169,21 @@ def test_psutil_fallback_skips_unmapped_drive(monkeypatch):
     # C: maps fine (so system-disk identification succeeds) while E: has
     # no physical mapping and must be skipped.
     _set_letter_map(monkeypatch, {"C": _D0})
-    _set_disk_usage(monkeypatch, total=32_000_000_000)
-    _patch_size_ioctl(monkeypatch, size=32_000_000_000)
+    _patch_disk_identity(monkeypatch, size=32_000_000_000, serial="SER-E")
 
     result = drives.DriveDetector()._list_with_psutil()
 
     assert result == []
 
 
-def test_psutil_fallback_uses_physical_path(monkeypatch):
+def test_psutil_fallback_uses_physical_path_and_serial(monkeypatch):
     _set_system_drive(monkeypatch, "C:")
     _set_partitions(monkeypatch, "E")
     monkeypatch.setitem(sys.modules, "win32file", _FakeWin32File)
     _set_letter_map(monkeypatch, {"C": _D0, "E": _D1})
-    _set_disk_usage(monkeypatch, total=32_000_000_000)
-    # Exact disk size unavailable → L15 fallback to the volume total.
-    _patch_size_ioctl(monkeypatch, fail=True)
+    calls = _patch_disk_identity(
+        monkeypatch, size=8_039_432_192, serial="AA08000000012551"
+    )
 
     result = drives.DriveDetector()._list_with_psutil()
 
@@ -208,8 +191,10 @@ def test_psutil_fallback_uses_physical_path(monkeypatch):
     assert result[0]["letter"] == "E"
     assert result[0]["physical_path"] == _D1
     assert not result[0]["physical_path"].startswith(r"\\.\E:")
-    assert result[0]["size_bytes"] == 32_000_000_000
-    assert result[0]["size_gb"] == 32
+    assert result[0]["size_bytes"] == 8_039_432_192
+    assert result[0]["size_gb"] == 8
+    assert result[0]["serial"] == "AA08000000012551"
+    assert calls == [_D1]
 
 
 def test_psutil_path_excludes_system_physical_disk(monkeypatch):
@@ -222,26 +207,26 @@ def test_psutil_path_excludes_system_physical_disk(monkeypatch):
     _set_letter_map(
         monkeypatch, {"C": _D0, "E": _D0, "F": _D1}  # E: lives on the OS disk
     )
-    _set_disk_usage(monkeypatch, total=16_000_000_000)
-    ioctl = _patch_size_ioctl(monkeypatch, size=16_000_000_000)
+    calls = _patch_disk_identity(monkeypatch, size=16_000_000_000, serial="SER-F")
 
     result = drives.DriveDetector()._list_with_psutil()
 
     assert [d["letter"] for d in result] == ["F"]
     assert result[0]["physical_path"] == _D1
-    # The excluded disk is skipped before its size is ever queried.
-    assert ioctl.opened == [_D1]
+    # The excluded disk is skipped before its identity is ever queried.
+    assert calls == [_D1]
 
 
 def test_psutil_merges_partitions_of_one_physical_stick(monkeypatch):
     """L15(b): a two-partition stick must produce ONE record whose letters
-    are the union (first letter stays primary), sized from the disk."""
+    are the union (first letter stays primary), sized/serialed from the disk."""
     _set_system_drive(monkeypatch, "C:")
     _set_partitions(monkeypatch, "E", "F")
     monkeypatch.setitem(sys.modules, "win32file", _FakeWin32File)
     _set_letter_map(monkeypatch, {"C": _D0, "E": _D1, "F": _D1})
-    _set_disk_usage(monkeypatch, total=16_000_000_000)
-    ioctl = _patch_size_ioctl(monkeypatch, size=32_000_000_000)
+    calls = _patch_disk_identity(
+        monkeypatch, size=32_000_000_000, serial="SER-STICK"
+    )
 
     result = drives.DriveDetector()._list_with_psutil()
 
@@ -251,62 +236,92 @@ def test_psutil_merges_partitions_of_one_physical_stick(monkeypatch):
     assert record["letter"] == "E"
     assert record["letters"] == ["E", "F"]
     assert record["name"] == "Drive E:"
+    assert record["serial"] == "SER-STICK"
     assert record["size_bytes"] == 32_000_000_000
     assert record["size_gb"] == 32
-    # One read-only IOCTL per physical disk, not per partition.
-    assert ioctl.opened == [_D1]
-    assert ioctl.write_flags == [False]
-    assert ioctl.closed == [0x1234]
+    # One metadata identity query per physical disk, not per partition.
+    assert calls == [_D1]
 
 
-def test_psutil_size_comes_from_disk_ioctl(monkeypatch):
-    """L15(a): size_bytes must be the whole-disk size from
-    IOCTL_DISK_GET_LENGTH_INFO, not the volume's size."""
+def test_psutil_size_and_serial_come_from_disk_identity(monkeypatch):
+    """L15(a): size_bytes and serial must come from the physical-handle
+    identity query, never from the volume size."""
     _set_system_drive(monkeypatch, "C:")
     _set_partitions(monkeypatch, "E")
     monkeypatch.setitem(sys.modules, "win32file", _FakeWin32File)
     _set_letter_map(monkeypatch, {"C": _D0, "E": _D1})
-    _set_disk_usage(monkeypatch, total=32_000_000_000)  # volume size (ignored)
-    ioctl = _patch_size_ioctl(monkeypatch, size=64_000_000_000)
+    calls = _patch_disk_identity(
+        monkeypatch, size=64_000_000_000, serial="SN-EXACT"
+    )
 
     result = drives.DriveDetector()._list_with_psutil()
 
     assert result[0]["size_bytes"] == 64_000_000_000
     assert result[0]["size_gb"] == 64
-    assert ioctl.opened == [_D1]
-    assert ioctl.write_flags == [False]
-    assert ioctl.closed == [0x1234]
+    assert result[0]["serial"] == "SN-EXACT"
+    assert calls == [_D1]
 
 
-def test_psutil_size_falls_back_to_volume_on_oserror(monkeypatch):
-    """L15(a): when the disk-size IOCTL fails the volume total is used —
-    and the handle (if opened) is always closed."""
-    from core import deviceio
-
+def test_psutil_identity_failure_skips_drive(monkeypatch, caplog):
+    """L15: a failed identity query must not silently publish the volume
+    size or an empty serial — the unqueryable drive is skipped (fail closed)."""
     _set_system_drive(monkeypatch, "C:")
     _set_partitions(monkeypatch, "E")
     monkeypatch.setitem(sys.modules, "win32file", _FakeWin32File)
     _set_letter_map(monkeypatch, {"C": _D0, "E": _D1})
-    _set_disk_usage(monkeypatch, total=32_000_000_000)
-    ioctl = _patch_size_ioctl(monkeypatch, fail=True)
+    calls = _patch_disk_identity(monkeypatch, fail=True)
 
-    result = drives.DriveDetector()._list_with_psutil()
+    with caplog.at_level(logging.WARNING, logger="flint"):
+        result = drives.DriveDetector()._list_with_psutil()
 
-    assert result[0]["size_bytes"] == 32_000_000_000
-    assert result[0]["size_gb"] == 32
-    assert ioctl.closed == [0x1234]
+    assert result == []
+    assert calls == [_D1]
+    assert "exact disk identity/capacity unavailable" in caplog.text
 
-    # open_drive itself failing (access denied) also falls back — and
-    # never attempts to close a handle that was never obtained.
-    def raising_open(path, *, write, flags=0, exclusive=False):
-        raise OSError("access denied")
 
-    monkeypatch.setattr(deviceio, "open_drive", raising_open)
-    result2 = drives.DriveDetector()._list_with_psutil()
+def test_psutil_zero_capacity_skips_drive(monkeypatch, caplog):
+    _set_system_drive(monkeypatch, "C:")
+    _set_partitions(monkeypatch, "E")
+    monkeypatch.setitem(sys.modules, "win32file", _FakeWin32File)
+    _set_letter_map(monkeypatch, {"C": _D0, "E": _D1})
+    _patch_disk_identity(monkeypatch, size=0, serial="SER-1")
 
-    assert result2[0]["size_bytes"] == 32_000_000_000
-    assert ioctl.opened == [_D1]
-    assert ioctl.closed == [0x1234]
+    with caplog.at_level(logging.WARNING, logger="flint"):
+        result = drives.DriveDetector()._list_with_psutil()
+
+    assert result == []
+    assert "exact disk identity/capacity unavailable" in caplog.text
+
+
+def test_psutil_identity_mismatch_skips_drive(monkeypatch, caplog):
+    """A handle that reports a different disk number is not trusted."""
+    _set_system_drive(monkeypatch, "C:")
+    _set_partitions(monkeypatch, "E")
+    monkeypatch.setitem(sys.modules, "win32file", _FakeWin32File)
+    _set_letter_map(monkeypatch, {"C": _D0, "E": _D1})
+    _patch_disk_identity(
+        monkeypatch,
+        size=32_000_000_000,
+        serial="SER-WRONG",
+        reported_path=r"\\.\PHYSICALDRIVE9",
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="flint"):
+        result = drives.DriveDetector()._list_with_psutil()
+
+    assert result == []
+    assert "disk identity mismatch" in caplog.text
+
+
+def test_psutil_failed_probe_skips_all_partitions_of_drive(monkeypatch):
+    _set_system_drive(monkeypatch, "C:")
+    _set_partitions(monkeypatch, "E", "F")
+    monkeypatch.setitem(sys.modules, "win32file", _FakeWin32File)
+    _set_letter_map(monkeypatch, {"C": _D0, "E": _D1, "F": _D1})
+    calls = _patch_disk_identity(monkeypatch, fail=True)
+
+    assert drives.DriveDetector()._list_with_psutil() == []
+    assert calls == [_D1]
 
 
 # --------------------------------------------- system-disk identification ----
@@ -612,7 +627,9 @@ def test_wmi_detector_emits_exact_size_bytes(monkeypatch):
     det = drives.DriveDetector()
     monkeypatch.setattr(det, "_system_disk_paths", lambda: set())
     monkeypatch.setattr(det, "_drive_letters", lambda d: ["E"])
-    monkeypatch.setattr(det, "_disk_size_bytes", lambda path, volume: 8_039_432_192)
+    calls = _patch_disk_identity(
+        monkeypatch, size=8_039_432_192, serial="HANDLE-SERIAL"
+    )
 
     result = det._list_with_wmi()
 
@@ -620,7 +637,34 @@ def test_wmi_detector_emits_exact_size_bytes(monkeypatch):
     assert result[0]["size_bytes"] == 8_039_432_192
     assert result[0]["size_gb"] == 8
     assert result[0]["physical_path"] == r"\\.\PHYSICALDRIVE1"
+    # WMI already reported the serial; the handle only fills gaps.
     assert result[0]["serial"] == "SN-FAKE-1"
+    assert calls == [r"\\.\PHYSICALDRIVE1"]
+
+
+def test_wmi_detector_fills_missing_serial_from_handle(monkeypatch):
+    disk = types.SimpleNamespace(
+        DeviceID=r"\\.\PHYSICALDRIVE1",
+        MediaType="Removable Media",
+        InterfaceType="USB",
+        Size="8004636160",
+        Caption="Fake Stick",
+        Model="Fake Stick",
+        SerialNumber="",
+    )
+    conn = types.SimpleNamespace(Win32_DiskDrive=lambda: [disk])
+    monkeypatch.setattr(drives.wmi, "WMI", lambda: conn)
+
+    det = drives.DriveDetector()
+    monkeypatch.setattr(det, "_system_disk_paths", lambda: set())
+    monkeypatch.setattr(det, "_drive_letters", lambda d: ["E"])
+    _patch_disk_identity(monkeypatch, size=8_039_432_192, serial="HANDLE-SERIAL")
+
+    result = det._list_with_wmi()
+
+    assert len(result) == 1
+    assert result[0]["serial"] == "HANDLE-SERIAL"
+    assert result[0]["size_bytes"] == 8_039_432_192
 
 
 def test_wmi_detector_falls_back_to_wmi_size(monkeypatch):
@@ -639,14 +683,16 @@ def test_wmi_detector_falls_back_to_wmi_size(monkeypatch):
     det = drives.DriveDetector()
     monkeypatch.setattr(det, "_system_disk_paths", lambda: set())
     monkeypatch.setattr(det, "_drive_letters", lambda d: ["E"])
-
-    monkeypatch.setattr(det, "_disk_size_bytes", lambda path, volume_size: volume_size)
+    _patch_disk_identity(monkeypatch, fail=True)
 
     result = det._list_with_wmi()
 
     assert len(result) == 1
+    # WMI's Size is a whole-disk size, so it is a valid fallback when the
+    # metadata handle query fails (unlike the psutil path's old volume size).
     assert result[0]["size_bytes"] == 8_004_636_160
     assert result[0]["size_gb"] == 8
+    assert result[0]["serial"] == "SN-FAKE-1"
 
 
 def test_wmi_detector_does_not_probe_filtered_disks(monkeypatch):
@@ -675,15 +721,10 @@ def test_wmi_detector_does_not_probe_filtered_disks(monkeypatch):
 
     det = drives.DriveDetector()
     monkeypatch.setattr(det, "_system_disk_paths", lambda: {r"\\.\PHYSICALDRIVE0"})
-    probed: list[str] = []
-    monkeypatch.setattr(
-        det,
-        "_disk_size_bytes",
-        lambda path, volume_size: probed.append(path) or volume_size,
-    )
+    calls = _patch_disk_identity(monkeypatch, size=1, serial="X")
 
     assert det._list_with_wmi() == []
-    assert probed == []
+    assert calls == []
 
 
 def test_drive_poller_keeps_interruption_requested_before_start():

@@ -5,6 +5,8 @@ same ``\\\\.\\PHYSICALDRIVEn`` slot between selection and I/O is refused.
 All handles here are fakes: nothing touches real storage.
 """
 
+import ctypes
+
 import pytest
 
 import core.backup as backup_mod
@@ -385,3 +387,134 @@ def test_validate_before_partition_is_a_noop_without_identity(monkeypatch, tmp_p
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not open")),
     )
     worker._validate_before_partition()
+
+
+# ---------------------------------------------------------------------------
+# Metadata-only physical-path identity query (drive detection)
+# ---------------------------------------------------------------------------
+
+
+class _PathKernel32:
+    def __init__(self, *, handle=0x55, error=0):
+        self.handle = handle
+        self.error = error
+        self.created: list[tuple] = []
+        self.closed: list[object] = []
+
+    def CreateFileW(self, *args):
+        self.created.append(args)
+        return self.handle
+
+    def GetLastError(self):
+        return self.error
+
+    def CloseHandle(self, handle):
+        self.closed.append(handle)
+
+
+def test_disk_identity_opens_metadata_only_and_closes(monkeypatch):
+    fake_k32 = _PathKernel32(handle=0x55)
+    monkeypatch.setattr(identity_mod, "kernel32", lambda: fake_k32)
+    seen: list[object] = []
+    result = DriveIdentity(
+        physical_path=r"\\.\PHYSICALDRIVE2",
+        serial="AA08000000012551",
+        size_bytes=8_039_432_192,
+    )
+
+    def fake_handle_identity(handle):
+        seen.append(handle)
+        return result
+
+    monkeypatch.setattr(identity_mod, "handle_identity", fake_handle_identity)
+
+    assert identity_mod.disk_identity(r"\\.\PHYSICALDRIVE2") is result
+    assert seen == [0x55]
+    assert fake_k32.closed == [0x55]
+    path, access, share, _security, disposition, flags, _template = (
+        fake_k32.created[0]
+    )
+    assert path == r"\\.\PHYSICALDRIVE2"
+    # Metadata-only access works without elevation and cannot lock/read data.
+    assert access == identity_mod.FILE_READ_ATTRIBUTES
+    assert share == (
+        identity_mod.FILE_SHARE_READ | identity_mod.FILE_SHARE_WRITE
+    )
+    assert disposition == identity_mod.OPEN_EXISTING
+    assert flags == 0
+
+
+def test_disk_identity_open_failure_reports_winerror(monkeypatch):
+    fake_k32 = _PathKernel32(handle=ctypes.c_void_p(-1).value, error=5)
+    monkeypatch.setattr(identity_mod, "kernel32", lambda: fake_k32)
+
+    with pytest.raises(OSError, match=r"error 5"):
+        identity_mod.disk_identity(r"\\.\PHYSICALDRIVE2")
+
+    assert fake_k32.closed == []
+
+
+def test_disk_identity_non_disk_handle_raises_and_closes(monkeypatch):
+    fake_k32 = _PathKernel32(handle=0x55)
+    monkeypatch.setattr(identity_mod, "kernel32", lambda: fake_k32)
+    monkeypatch.setattr(identity_mod, "handle_identity", lambda handle: None)
+
+    with pytest.raises(OSError, match="did not report a disk device number"):
+        identity_mod.disk_identity(r"\\.\PHYSICALDRIVE2")
+
+    assert fake_k32.closed == [0x55]
+
+
+class _CapacityKernel32:
+    def __init__(self, *, geometry_size=None):
+        self.geometry_size = geometry_size
+        self.codes: list[int] = []
+
+    def DeviceIoControl(
+        self, handle, code, inbuf, inlen, outbuf, outlen, returned, overlapped
+    ):
+        self.codes.append(code)
+        if code == identity_mod.IOCTL_STORAGE_GET_DEVICE_NUMBER:
+            number = outbuf._obj
+            number.DeviceType = 7
+            number.DeviceNumber = 2
+            number.PartitionNumber = 0
+            returned._obj.value = ctypes.sizeof(number)
+            return 1
+        if (
+            code == identity_mod.IOCTL_DISK_GET_DRIVE_GEOMETRY_EX
+            and self.geometry_size
+        ):
+            geometry = outbuf._obj
+            geometry.DiskSize = self.geometry_size
+            returned._obj.value = ctypes.sizeof(geometry)
+            return 1
+        return 0
+
+
+def test_handle_query_falls_back_to_geometry_capacity(monkeypatch):
+    """IOCTL_DISK_GET_LENGTH_INFO fails on a metadata-only handle; the
+    geometry IOCTL still reports the exact disk capacity."""
+    fake_k32 = _CapacityKernel32(geometry_size=8_039_432_192)
+    monkeypatch.setattr(identity_mod, "kernel32", lambda: fake_k32)
+
+    def no_length_info(handle):
+        raise OSError("could not determine drive size")
+
+    monkeypatch.setattr(identity_mod, "drive_size", no_length_info)
+
+    assert identity_mod._handle_query(0x55) == (
+        2,
+        "",
+        8_039_432_192,
+    )
+    assert identity_mod.IOCTL_DISK_GET_DRIVE_GEOMETRY_EX in fake_k32.codes
+
+
+def test_handle_query_prefers_drive_size_when_available(monkeypatch):
+    fake_k32 = _CapacityKernel32(geometry_size=8_039_432_192)
+    monkeypatch.setattr(identity_mod, "kernel32", lambda: fake_k32)
+    monkeypatch.setattr(identity_mod, "drive_size", lambda handle: 123_456)
+
+    assert identity_mod._handle_query(0x55) == (2, "", 123_456)
+    assert identity_mod.IOCTL_DISK_GET_DRIVE_GEOMETRY_EX not in fake_k32.codes

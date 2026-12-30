@@ -1,7 +1,6 @@
 import gc
 import logging
 import os
-import shutil
 import threading
 import winreg
 from collections.abc import Callable
@@ -13,6 +12,8 @@ import psutil
 import pythoncom
 import wmi
 from PyQt6.QtCore import QThread, pyqtSignal
+
+from core.identity import DriveIdentity, disk_identity
 
 logger = logging.getLogger("flint")
 
@@ -395,11 +396,18 @@ class DriveDetector:
             physical_path = str(record.get("physical_path") or "")
             if not physical_path:
                 continue
-            wmi_size = int(record.get("size_bytes") or 0)
-            exact_size = self._disk_size_bytes(physical_path, wmi_size)
-            if exact_size > 0:
-                record["size_bytes"] = exact_size
-                record["size_gb"] = round(exact_size / 1_000_000_000)
+            identity = self._probe_disk_identity(physical_path)
+            if identity is not None:
+                if identity.size_bytes > 0:
+                    record["size_bytes"] = identity.size_bytes
+                    record["size_gb"] = round(
+                        identity.size_bytes / 1_000_000_000
+                    )
+                if not record.get("serial") and identity.serial:
+                    record["serial"] = identity.serial
+            # WMI's Win32_DiskDrive.Size is already a whole-disk size, so
+            # keeping it when the handle query fails is a valid fallback.
+            # (This is not a volume size like the psutil path used to use.)
         return records
 
     @staticmethod
@@ -480,30 +488,31 @@ class DriveDetector:
             return None
         return extents[0]
 
-    def _disk_size_bytes(self, physical_path: str, volume_total: int) -> int:
-        """Exact disk size in bytes, falling back to the volume size.
+    def _probe_disk_identity(
+        self, physical_path: str
+    ) -> DriveIdentity | None:
+        """Serial and exact capacity from the physical disk handle.
 
-        L15: the psutil path only knows a *volume* size, which under-reports
-        multi-partition sticks; query the whole disk with
-        IOCTL_DISK_GET_LENGTH_INFO (read-only open) so both enumeration
-        paths publish the same disk size.  Only an OSError from the
-        IOCTL falls back to ``shutil.disk_usage(...).total``.
+        Reuses the same handle-based identity query as the writer's
+        pre-flight validation, opened metadata-only so it works without
+        elevation. Returns None when the disk cannot be queried or the
+        handle reports a different device number than *physical_path*.
         """
-        from core.deviceio import drive_size, kernel32, open_drive
-
-        handle: Any = None
         try:
-            handle = open_drive(physical_path, write=False)
-            return drive_size(handle)
-        except OSError:
-            logger.warning(
-                "exact disk size unavailable for %s; using volume size",
-                physical_path,
+            identity = disk_identity(physical_path)
+        except OSError as exc:
+            logger.debug(
+                "disk identity query failed for %s: %s", physical_path, exc
             )
-            return volume_total
-        finally:
-            if handle is not None:
-                kernel32().CloseHandle(handle)
+            return None
+        if identity.physical_path.casefold() != physical_path.casefold():
+            logger.debug(
+                "disk identity mismatch for %s: handle reported %s",
+                physical_path,
+                identity.physical_path,
+            )
+            return None
+        return identity
 
     def _list_with_psutil(self) -> list[dict[str, Any]]:
         import win32file
@@ -514,7 +523,7 @@ class DriveDetector:
                 "system disk could not be identified; refusing to enumerate"
             )
 
-        removable: list[tuple[str, str, int]] = []  # (letter, mountpoint, volume size)
+        removable: list[str] = []
         for part in psutil.disk_partitions(all=False):
             letter = self._drive_letter_from_path(part.device)
             if letter is None:
@@ -529,21 +538,16 @@ class DriveDetector:
                 is_removable = False
             if not is_removable:
                 continue
-            try:
-                size_bytes = shutil.disk_usage(part.mountpoint).total
-            except Exception:
-                logger.exception("shutil.disk_usage failed for %s", part.mountpoint)
-                size_bytes = 0
-            removable.append((letter, part.mountpoint, size_bytes))
+            removable.append(letter)
 
         if not removable:
             return []
 
-        letters = [letter for letter, _, _ in removable]
-        path_map = self._map_physical_paths(letters)
+        path_map = self._map_physical_paths(removable)
 
         by_path: dict[str, dict[str, Any]] = {}
-        for letter, _mountpoint, volume_size in removable:
+        skipped: set[str] = set()
+        for letter in removable:
             physical = path_map.get(letter)
             if physical is None:
                 logger.warning(
@@ -573,15 +577,31 @@ class DriveDetector:
                     if not record[key] and value:
                         record[key] = value
                 continue
-            size_bytes = self._disk_size_bytes(physical, volume_size)
+            if physical in skipped:
+                continue
+            # L15: the volume size under-reports multi-partition sticks and
+            # the old fallback published it silently. Use the physical-handle
+            # identity query for serial + exact capacity; if it fails, fail
+            # closed (skip the drive) instead of substituting a volume size.
+            identity = self._probe_disk_identity(physical)
+            if identity is None or identity.size_bytes <= 0:
+                skipped.add(physical)
+                logger.warning(
+                    "psutil fallback: skipping %s: exact disk identity/"
+                    "capacity unavailable for %s",
+                    letter,
+                    physical,
+                )
+                continue
+            size_bytes = identity.size_bytes
             by_path[physical] = {
                 "name": f"Drive {letter}:",
                 "letter": letter,
                 "size_bytes": size_bytes,
-                "size_gb": round(size_bytes / 1_000_000_000) if size_bytes else 0,
+                "size_gb": round(size_bytes / 1_000_000_000),
                 "bus_type": "USB",
                 "model": f"USB Drive {letter}:",
-                "serial": "",
+                "serial": identity.serial,
                 "letters": [letter],
                 "physical_path": physical,
             }

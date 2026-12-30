@@ -25,15 +25,24 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from core.deviceio import drive_size, kernel32
+from core.deviceio import (
+    FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
+    OPEN_EXISTING,
+    drive_size,
+    kernel32,
+)
 
 logger = logging.getLogger("flint")
 
 IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x2D1080
 IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400
+IOCTL_DISK_GET_DRIVE_GEOMETRY_EX = 0x000700A0
+FILE_READ_ATTRIBUTES = 0x80
 _STORAGE_DEVICE_PROPERTY = 0
 _PROPERTY_STANDARD_QUERY = 0
 _DESCRIPTOR_BUFFER = 1024
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 _PHYSICAL_DRIVE_RE = re.compile(
     r"^\\\\\.\\PHYSICALDRIVE(\d+)$", re.IGNORECASE
@@ -71,6 +80,23 @@ class _StorageDeviceDescriptor(ctypes.Structure):
         ("BusType", ctypes.c_ulong),
         ("RawPropertiesLength", ctypes.c_ulong),
         ("RawDeviceProperties", ctypes.c_ubyte * 1),
+    ]
+
+
+class _DiskGeometry(ctypes.Structure):
+    _fields_ = [
+        ("Cylinders", ctypes.c_longlong),
+        ("MediaType", ctypes.c_ulong),
+        ("TracksPerCylinder", ctypes.c_ulong),
+        ("SectorsPerTrack", ctypes.c_ulong),
+        ("BytesPerSector", ctypes.c_ulong),
+    ]
+
+
+class _DiskGeometryEx(ctypes.Structure):
+    _fields_ = [
+        ("Geometry", _DiskGeometry),
+        ("DiskSize", ctypes.c_longlong),
     ]
 
 
@@ -231,8 +257,33 @@ def _handle_query(handle: Any) -> tuple[int | None, str, int]:
     try:
         capacity = drive_size(handle)
     except OSError:
-        capacity = 0
+        capacity = _geometry_capacity(handle)
     return int(number.DeviceNumber), serial, capacity
+
+
+def _geometry_capacity(handle: Any) -> int:
+    """Disk capacity via IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, or 0.
+
+    ``IOCTL_DISK_GET_LENGTH_INFO`` needs read access and fails on a
+    metadata-only handle (``FILE_READ_ATTRIBUTES``), but the geometry
+    query works there, so drive detection can read the exact disk capacity
+    without elevation.
+    """
+    geometry = _DiskGeometryEx()
+    returned = ctypes.c_ulong()
+    ok = kernel32().DeviceIoControl(
+        handle,
+        IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+        None,
+        0,
+        ctypes.byref(geometry),
+        ctypes.sizeof(geometry),
+        ctypes.byref(returned),
+        None,
+    )
+    if ok and geometry.DiskSize > 0:
+        return int(geometry.DiskSize)
+    return 0
 
 
 def handle_identity(handle: Any) -> DriveIdentity | None:
@@ -245,6 +296,38 @@ def handle_identity(handle: Any) -> DriveIdentity | None:
         serial=serial,
         size_bytes=capacity,
     )
+
+
+def disk_identity(path: str) -> DriveIdentity:
+    """Query device number, serial and capacity for a physical-drive path.
+
+    Opens *path* with metadata-only access (``FILE_READ_ATTRIBUTES``) and
+    shared read/write, so the query works without elevation and never locks
+    or modifies the media.  Raises :class:`OSError` when the device cannot
+    be opened or does not report a disk device number.
+    """
+    k32 = kernel32()
+    handle = k32.CreateFileW(
+        path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if not handle or handle == _INVALID_HANDLE_VALUE:
+        error = k32.GetLastError()
+        raise OSError(
+            f"could not open {path} for identity query (error {error})"
+        )
+    try:
+        identity = handle_identity(handle)
+    finally:
+        k32.CloseHandle(handle)
+    if identity is None:
+        raise OSError(f"{path} did not report a disk device number")
+    return identity
 
 
 def validate_handle(
