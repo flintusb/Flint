@@ -1780,6 +1780,13 @@ class MainWindow(QMainWindow):
         self._build_dots_menu().exec(QCursor.pos())
 
     def _build_settings_page(self) -> QWidget:
+        scroll = QScrollArea()
+        self._settings_scroll = scroll
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
         page = QWidget()
         col = QVBoxLayout(page)
         col.setContentsMargins(24, 20, 24, 20)
@@ -1963,7 +1970,8 @@ class MainWindow(QMainWindow):
         col.addWidget(behavior)
         col.addWidget(actions)
         col.addStretch()
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     def _set_theme(self, theme: str) -> None:
         from ui.style import build_style

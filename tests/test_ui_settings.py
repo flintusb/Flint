@@ -2,7 +2,7 @@
 toggle and close-event behavior."""
 
 import pytest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QLabel, QScrollArea
 
 
 @pytest.fixture(scope="module")
@@ -67,6 +67,35 @@ def test_settings_page_reachable_from_nav(qapp, tmp_path):
         w._on_nav_clicked(0)
         assert w._pages.currentIndex() == 0
         assert not w._bottombar.isHidden()
+    finally:
+        w._shutdown()
+
+
+def test_settings_page_scrolls_instead_of_squeezing_labels(qapp, tmp_path):
+    from PyQt6.QtTest import QTest
+
+    w = _make_window(qapp, tmp_path)
+    try:
+        page = w._pages.widget(3)
+        assert isinstance(page, QScrollArea)
+        assert page.widgetResizable()
+        w.show()
+        w._on_nav_clicked(3)
+        w.setMinimumHeight(200)
+        w.resize(900, 320)
+        QTest.qWait(50)
+
+        inner = page.widget()
+        assert inner is not None
+        assert page.verticalScrollBar().maximum() > 0
+        labels = {lbl.text(): lbl for lbl in inner.findChildren(QLabel)}
+        for text in (
+            "Minimize to system tray when the app is closed",
+            "Eject drive automatically after a successful flash",
+            "Ask before restarting Flint with administrator rights",
+        ):
+            label = labels[text]
+            assert label.height() >= label.heightForWidth(label.width())
     finally:
         w._shutdown()
 
