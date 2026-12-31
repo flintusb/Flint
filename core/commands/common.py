@@ -411,6 +411,12 @@ def _run_worker(worker: Any) -> tuple[bool, str]:
     def on_total(n: int) -> None:
         state["total"] = float(n)
 
+    def on_warning(message: str) -> None:
+        # Copy-complete warnings (e.g. post-copy TPM bypass failure) are
+        # success outcomes carrying a diagnostic; remember them in case a
+        # worker emits its warning separately from `done`.
+        outcome["warning"] = message
+
     def on_done(ok: bool, message: str) -> None:
         outcome["ok"] = ok
         outcome["message"] = message
@@ -426,6 +432,9 @@ def _run_worker(worker: Any) -> tuple[bool, str]:
     total_signal = getattr(worker, "total_bytes", None)
     if total_signal is not None:
         total_signal.connect(on_total)
+    warning_signal = getattr(worker, "warning", None)
+    if warning_signal is not None:
+        warning_signal.connect(on_warning)
     worker.done.connect(on_done)
     worker.start()
     try:
@@ -435,7 +444,11 @@ def _run_worker(worker: Any) -> tuple[bool, str]:
     wait = getattr(worker, "wait", None)
     if callable(wait):
         wait()
-    return bool(outcome.get("ok", False)), str(outcome.get("message", ""))
+    ok = bool(outcome.get("ok", False))
+    message = str(outcome.get("message", ""))
+    if ok and not message and outcome.get("warning"):
+        message = str(outcome["warning"])
+    return ok, message
 
 
 def _iso_digest(image: str) -> tuple[str | None, str | None]:
@@ -521,6 +534,8 @@ def _bypass_tpm_error(opts: dict[str, object], images: list[str]) -> str | None:
         return None
     from core.decompress import is_compressed
     from core.diskpart import resolve_write_mode
+    from core.iso import has_boot_wim
+    from core.tpm_bypass import preflight_error
 
     for image in images:
         if is_compressed(image):
@@ -536,14 +551,21 @@ def _bypass_tpm_error(opts: dict[str, object], images: list[str]) -> str | None:
                 "could not resolve write mode for %s", image, exc_info=True
             )
             continue
-        if effective == "filecopy":
-            continue
-        return (
-            "--bypass-tpm only takes effect in file-copy mode, but "
-            f"{_cli.os.path.basename(image)} would be written as "
-            f"'{effective}' — pass --write-mode filecopy (hybrid images "
-            "and backup images always write raw)"
-        )
+        if effective != "filecopy":
+            return (
+                "--bypass-tpm only takes effect in file-copy mode, but "
+                f"{_cli.os.path.basename(image)} would be written as "
+                f"'{effective}' — pass --write-mode filecopy (hybrid images "
+                "and backup images always write raw)"
+            )
+        if not has_boot_wim(image):
+            return (
+                f"{_cli.os.path.basename(image)} has no sources\\boot.wim — "
+                "--bypass-tpm only works on Windows Setup media"
+            )
+    problem = preflight_error()
+    if problem:
+        return problem
     return None
 
 

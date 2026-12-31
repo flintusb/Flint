@@ -1347,6 +1347,13 @@ def _filecopy_setup(monkeypatch, tmp_path, **kwargs):
     monkeypatch.setattr(
         writer.iso_mod, "list_iso_paths", lambda path: {"casper/vmlinuz"}
     )
+    # The fixture image is not Windows Setup media and the test machine's
+    # DISM WIM provider is not guaranteed; the bypass preflight must pass
+    # so the tests exercise the copy pipeline around it.
+    monkeypatch.setattr(writer.iso_mod, "has_boot_wim", lambda path: True)
+    monkeypatch.setattr(
+        "core.tpm_bypass.preflight_error", lambda: None
+    )
     return _monkeypatched_writer(monkeypatch, tmp_path, **kwargs)
 
 
@@ -1511,6 +1518,179 @@ def test_filecopy_cancel_after_persistence_skips_tpm_patch(tmp_path, monkeypatch
 
     assert results == [(False, "cancelled")]
     assert tpm_calls == []
+
+
+def test_filecopy_tpm_preflight_failure_happens_before_partition(
+    tmp_path, monkeypatch
+):
+    """L13: missing DISM/WIM prerequisites fail before the target is wiped."""
+    from core import jobs
+
+    w, payload = _filecopy_setup(monkeypatch, tmp_path, bypass_tpm=True)
+    jobs.save_manifest(w.manifest_path, _resume_manifest(w, payload))
+    problem = (
+        "TPM bypass requires DISM with WIM mounting support, but these "
+        "components are missing: wimgapi.dll"
+    )
+    monkeypatch.setattr(
+        "core.tpm_bypass.preflight_error", lambda: problem
+    )
+    partition_calls: list[object] = []
+    monkeypatch.setattr(
+        writer.diskpart,
+        "prepare_partition",
+        lambda *args, **kwargs: partition_calls.append(args) or "X",
+    )
+    patch_calls: list[str] = []
+    monkeypatch.setattr(
+        "core.tpm_bypass.patch_boot_wim_on_usb",
+        lambda letter: patch_calls.append(letter),
+    )
+    results: list[tuple[bool, str]] = []
+    warnings: list[str] = []
+    w.done.connect(lambda ok, msg: results.append((ok, msg)))
+    w.warning.connect(warnings.append)
+
+    w.run()
+
+    assert partition_calls == []
+    assert patch_calls == []
+    assert warnings == []
+    assert results == [(False, problem)]
+    reloaded = jobs.load_manifest(w.manifest_path)
+    assert reloaded.state == "resumable"
+    assert reloaded.error == problem
+    assert reloaded.warning is None
+
+
+def test_filecopy_tpm_preflight_rejects_image_without_boot_wim(
+    tmp_path, monkeypatch
+):
+    """L13: a non-Windows image is refused before the drive is partitioned."""
+    from core import jobs
+
+    w, payload = _filecopy_setup(monkeypatch, tmp_path, bypass_tpm=True)
+    jobs.save_manifest(w.manifest_path, _resume_manifest(w, payload))
+    monkeypatch.setattr(writer.iso_mod, "has_boot_wim", lambda path: False)
+    partition_calls: list[object] = []
+    monkeypatch.setattr(
+        writer.diskpart,
+        "prepare_partition",
+        lambda *args, **kwargs: partition_calls.append(args) or "X",
+    )
+    results: list[tuple[bool, str]] = []
+    w.done.connect(lambda ok, msg: results.append((ok, msg)))
+
+    w.run()
+
+    assert partition_calls == []
+    assert results and results[0][0] is False
+    assert "no sources\\boot.wim" in results[0][1]
+    reloaded = jobs.load_manifest(w.manifest_path)
+    assert reloaded.state == "resumable"
+
+
+def test_filecopy_tpm_post_copy_failure_is_warning_success(
+    tmp_path, monkeypatch
+):
+    """L13: a copy-complete TPM failure is a warning, not a failed flash.
+
+    The manifest is discarded (nothing to resume), progress reaches 100,
+    the warning signal fires with the retry hint, and done reports success
+    once without running verification."""
+    from core import jobs
+    from core.tpm_bypass import TpmBypassError
+
+    w, payload = _filecopy_setup(
+        monkeypatch,
+        tmp_path,
+        bypass_tpm=True,
+        verify_after_write=True,
+    )
+    jobs.save_manifest(w.manifest_path, _resume_manifest(w, payload))
+    warning_text = (
+        "TPM bypass could not patch sources\\boot.wim on X: DISM could not "
+        "mount E:\\sources\\boot.wim: boom. Only the TPM bypass is missing "
+        "\u2014 the copied image is intact and does not need to be "
+        "rewritten. No offline hive or WIM mount was left behind, so the "
+        "bypass can be retried cleanly with `flint bypass-tpm --drive X:`."
+    )
+
+    def fail_patch(letter):
+        raise TpmBypassError(warning_text)
+
+    monkeypatch.setattr("core.tpm_bypass.patch_boot_wim_on_usb", fail_patch)
+    verify_calls: list[object] = []
+    monkeypatch.setattr(
+        w,
+        "_verify_after_write",
+        lambda *args, **kwargs: verify_calls.append((args, kwargs)),
+    )
+    results: list[tuple[bool, str]] = []
+    warnings: list[str] = []
+    progress: list[float] = []
+    w.done.connect(lambda ok, msg: results.append((ok, msg)))
+    w.warning.connect(warnings.append)
+    w.progress.connect(progress.append)
+
+    w.run()
+
+    assert warnings == [warning_text]
+    assert results == [(True, warning_text)]
+    assert progress[-1] == 100.0
+    assert verify_calls == []
+    assert not os.path.exists(w.manifest_path)
+
+
+def test_filecopy_tpm_unexpected_error_is_wrapped_as_warning(
+    tmp_path, monkeypatch
+):
+    """L13: any post-copy patch failure becomes the copy-intact warning."""
+    from core import jobs
+
+    w, payload = _filecopy_setup(monkeypatch, tmp_path, bypass_tpm=True)
+    jobs.save_manifest(w.manifest_path, _resume_manifest(w, payload))
+    monkeypatch.setattr(
+        "core.tpm_bypass.patch_boot_wim_on_usb",
+        lambda letter: (_ for _ in ()).throw(RuntimeError("dism crashed")),
+    )
+    results: list[tuple[bool, str]] = []
+    w.done.connect(lambda ok, msg: results.append((ok, msg)))
+
+    w.run()
+
+    assert len(results) == 1
+    ok, message = results[0]
+    assert ok is True
+    assert "TPM bypass could not patch" in message
+    assert "dism crashed" in message
+    assert "copied image is intact" in message
+    assert "flint bypass-tpm --drive X:" in message
+    assert not os.path.exists(w.manifest_path)
+
+
+def test_filecopy_tpm_success_applies_patch_and_emits_no_warning(
+    tmp_path, monkeypatch
+):
+    w, _payload = _filecopy_setup(monkeypatch, tmp_path, bypass_tpm=True)
+    patch_calls: list[str] = []
+    monkeypatch.setattr(
+        "core.tpm_bypass.patch_boot_wim_on_usb",
+        lambda letter: patch_calls.append(letter),
+    )
+    results: list[tuple[bool, str]] = []
+    warnings: list[str] = []
+    notes: list[str] = []
+    w.done.connect(lambda ok, msg: results.append((ok, msg)))
+    w.warning.connect(warnings.append)
+    w.note.connect(notes.append)
+
+    w.run()
+
+    assert patch_calls == ["X"]
+    assert warnings == []
+    assert results == [(True, "")]
+    assert any("TPM" in note for note in notes)
 
 
 # ------------------------------------- capacity / source-target guards ------

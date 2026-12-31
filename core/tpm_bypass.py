@@ -13,12 +13,14 @@ Windows Setup / WinPE environment).  This is the same technique used by
 Rufus and does not modify any Windows executables — only data (registry
 entries) inside the WIM image.
 
-The bypass runs *after* the image has already been copied, so every
-failure is reported as :class:`TpmBypassError` (an ``OSError``) whose
-message separates "copied but bypass failed" from a failed write.  The
-offline ``HKLM\\OFFLINE`` hive and the WIM mount are always released on
-every path that created them, so a failed attempt does not poison the
-next one.
+The bypass runs *after* the image has already been copied.  A failure
+at that point is still raised as :class:`TpmBypassError` (an ``OSError``),
+but callers treat it as a copy-complete warning: the written image is
+intact and only ``sources\\boot.wim`` is unpatched, so the patch can be
+retried with ``flint bypass-tpm --drive <letter>:`` without rewriting the
+drive.  The offline ``HKLM\\OFFLINE`` hive and the WIM mount are always
+released on every path that created them, so a failed attempt does not
+poison the next one.
 """
 
 import logging
@@ -40,6 +42,47 @@ _HIVE_KEY = "HKLM\\OFFLINE"
 #: hive file open; retry a couple of times before giving up.
 _UNLOAD_RETRIES = 3
 _UNLOAD_RETRY_DELAY = 0.5
+#: DISM can briefly report the mount in use right after a registry write;
+#: retry the unmount with exponential backoff before cleaning up.
+_UNMOUNT_RETRIES = 3
+_UNMOUNT_RETRY_DELAY = 0.5
+
+
+def _prerequisite_files() -> list[tuple[str, str]]:
+    """Label/path pairs of the tools and WIM-mount components needed."""
+    drivers = os.path.join(_SYSTEM32, "drivers")
+    return [
+        ("dism.exe", _DISM),
+        ("reg.exe", _REG),
+        ("wimgapi.dll", os.path.join(_SYSTEM32, "wimgapi.dll")),
+        ("wimserv.exe", os.path.join(_SYSTEM32, "wimserv.exe")),
+        (r"drivers\wimmount.sys", os.path.join(drivers, "wimmount.sys")),
+        (r"drivers\wof.sys", os.path.join(drivers, "wof.sys")),
+    ]
+
+
+def missing_prerequisites() -> list[str]:
+    """Names of required DISM/registry/WIM-mount components not present."""
+    return [
+        name for name, path in _prerequisite_files() if not os.path.isfile(path)
+    ]
+
+
+def preflight_error() -> str | None:
+    """Why the TPM bypass cannot run on this machine, or ``None``.
+
+    Checked by the CLI and the writer before the target is partitioned so a
+    machine without DISM's WIM provider fails cleanly instead of after a
+    completed copy.
+    """
+    missing = missing_prerequisites()
+    if not missing:
+        return None
+    return (
+        "TPM bypass requires DISM with WIM mounting support, but these "
+        f"components are missing: {', '.join(missing)} — install the "
+        "Windows Deployment Tools (DISM WIM provider) and retry"
+    )
 
 
 class TpmBypassError(OSError):
@@ -70,8 +113,8 @@ def patch_boot_wim_on_usb(drive_letter: str) -> None:
     ------
     TpmBypassError
         If ``boot.wim`` is missing or any dism / reg step fails.  The
-        image is on the drive by this point, so the message states that
-        only the patch is missing, and explains how to retry.
+        message states that the copy is intact, only the patch is missing,
+        and how to retry it with ``flint bypass-tpm --drive <letter>:``.
     """
     boot_wim = f"{drive_letter}:\\sources\\boot.wim"
     if not os.path.isfile(boot_wim):
@@ -122,41 +165,54 @@ def _apply_patch(boot_wim: str, mount_dir: str) -> TpmBypassError | None:
     try:
         _unmount(mount_dir)
     except Exception as exc:
-        unmount_error = TpmBypassError(
-            f"DISM could not unmount the mounted image: {_describe(exc)} — "
-            f"run `dism /Unmount-Image /MountDir:{mount_dir} /Discard` "
-            "(or `dism /cleanup-wim`) before retrying",
-            cleanup_ok=False,
+        unmount_reason = (
+            f"DISM could not unmount the mounted image: {_describe(exc)}"
         )
+        cleanup_failure = _cleanup_wim()
+        if cleanup_failure is None:
+            unmount_error = TpmBypassError(
+                f"{unmount_reason} — `dism /Cleanup-WIM` released the "
+                "leftover mount, so the bypass can be retried",
+                cleanup_ok=True,
+            )
+        else:
+            unmount_error = TpmBypassError(
+                f"{unmount_reason} — `dism /Cleanup-WIM` also failed: "
+                f"{_describe(cleanup_failure)}; run "
+                f"`dism /Unmount-Image /MountDir:{mount_dir} /Discard` "
+                "or `dism /Cleanup-WIM` manually before retrying",
+                cleanup_ok=False,
+            )
         if patch_error is None:
             return unmount_error
         return TpmBypassError(
             f"{patch_error}; {unmount_error}",
-            cleanup_ok=False,
+            cleanup_ok=patch_error.cleanup_ok and unmount_error.cleanup_ok,
         )
 
     return patch_error
 
 
 def _bypass_error(error: TpmBypassError, drive_letter: str) -> TpmBypassError:
-    """Frame a step failure as "copied, but the bypass failed"."""
+    """Frame a step failure as "copy intact, bypass missing, retryable"."""
     reason = str(error)
+    retry_command = f"flint bypass-tpm --drive {drive_letter}:"
     if error.cleanup_ok:
         retry = (
-            "No offline hive or WIM mount was left behind, so re-running "
-            "the flash retries cleanly."
+            "No offline hive or WIM mount was left behind, so the bypass "
+            f"can be retried cleanly with `{retry_command}`."
         )
     else:
         retry = (
             "Clear the leftover state named above first "
-            "(`reg unload HKLM\\OFFLINE` or `dism /cleanup-wim`), then "
-            "re-run the flash — otherwise the next attempt starts against "
-            "a hive/mount that is still in use."
+            "(`reg unload HKLM\\OFFLINE` or `dism /Cleanup-WIM`), then "
+            f"retry with `{retry_command}` — otherwise the next attempt "
+            "starts against a hive/mount that is still in use."
         )
     return TpmBypassError(
-        f"TPM bypass failed after the image was copied to {drive_letter}: "
-        f"{reason}. Only sources\\boot.wim is unpatched, so the flash is "
-        f"reported as failed even though the copy completed. {retry}",
+        f"TPM bypass could not patch sources\\boot.wim on {drive_letter}: "
+        f"{reason}. Only the TPM bypass is missing — the copied image is "
+        f"intact and does not need to be rewritten. {retry}",
         cleanup_ok=error.cleanup_ok,
     )
 
@@ -197,19 +253,49 @@ def _mount(wim_path: str, mount_dir: str) -> None:
 
 
 def _unmount(mount_dir: str) -> None:
-    """Unmount and commit changes."""
-    logger.info("dism: unmounting %s", mount_dir)
-    subprocess.run(
-        [
-            _DISM,
-            "/Unmount-Image",
-            f"/MountDir:{mount_dir}",
-            "/Commit",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    """Unmount and commit changes, retrying transient in-use failures."""
+    argv = [
+        _DISM,
+        "/Unmount-Image",
+        f"/MountDir:{mount_dir}",
+        "/Commit",
+    ]
+    last: BaseException | None = None
+    for attempt in range(1, _UNMOUNT_RETRIES + 1):
+        logger.info(
+            "dism: unmounting %s (attempt %d/%d)",
+            mount_dir,
+            attempt,
+            _UNMOUNT_RETRIES,
+        )
+        try:
+            subprocess.run(argv, check=True, capture_output=True, text=True)
+            return
+        except Exception as exc:
+            last = exc
+            if attempt < _UNMOUNT_RETRIES:
+                time.sleep(_UNMOUNT_RETRY_DELAY * (2 ** (attempt - 1)))
+    assert last is not None
+    raise last
+
+
+def _cleanup_wim() -> BaseException | None:
+    """Best-effort ``dism /Cleanup-WIM`` to release a stuck mount.
+
+    Returns ``None`` on success or the last failure; never raises, so it
+    is safe to call while an unmount error is being reported.
+    """
+    logger.info("dism: cleaning up stale WIM mounts")
+    try:
+        subprocess.run(
+            [_DISM, "/Cleanup-WIM"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return None
+    except Exception as exc:
+        return exc
 
 
 def _unload_hive(hive_key: str) -> BaseException | None:

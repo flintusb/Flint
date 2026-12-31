@@ -343,6 +343,7 @@ class MainWindow(QMainWindow):
         "_write_controller", "active_image"
     )
     _write_note = _ControllerState("_write_controller", "note")
+    _write_warning = _ControllerState("_write_controller", "warning")
 
     def __init__(self) -> None:
         super().__init__()
@@ -4727,6 +4728,7 @@ class MainWindow(QMainWindow):
         self._write_controller.attach_writer(writer)
         writer.mode.connect(self._on_write_mode)
         writer.note.connect(self._on_write_note)
+        writer.warning.connect(self._on_write_warning)
         writer.progress.connect(self._on_write_progress)
         writer.speed_mbps.connect(self._progress.set_speed)
         writer.written_bytes.connect(self._progress.set_written)
@@ -4844,6 +4846,9 @@ class MainWindow(QMainWindow):
     def _on_write_note(self, note: str) -> None:
         self._write_note = note
 
+    def _on_write_warning(self, message: str) -> None:
+        self._write_warning = message
+
     def _on_write_phase(self, phase: str) -> None:
         if phase == "Verifying":
             # The in-writer verify reuses the write progress bar: freeze the
@@ -4890,6 +4895,22 @@ class MainWindow(QMainWindow):
             return
         if not ok:
             self._finish_flash(False, message or "Write failed", None)
+            return
+        warning = self._write_warning or message
+        self._write_warning = None
+        if warning:
+            self._finish_flash(
+                True,
+                "",
+                None,
+                skipped_verify=True,
+                skipped_note=(
+                    "Verification skipped \u2014 file-copy writes create a "
+                    "filesystem layout, so the drive is not byte-identical "
+                    "to the image."
+                ),
+                warning=warning,
+            )
             return
         if self._write_was_filecopy:
             self._finish_flash(
@@ -6808,6 +6829,7 @@ class MainWindow(QMainWindow):
         verified_sha: str | None,
         skipped_verify: bool = False,
         skipped_note: str | None = None,
+        warning: str | None = None,
     ) -> None:
         self._finish_operation("write")
         self._writing = False
@@ -6849,7 +6871,10 @@ class MainWindow(QMainWindow):
 
         if succeeded:
             self._progress.set_done()
-            if skipped_verify:
+            if warning:
+                self._progress.set_warning(warning)
+                self._done_label.setText("Flash complete")
+            elif skipped_verify:
                 self._progress.set_warning(
                     skipped_note
                     or (
@@ -6935,12 +6960,21 @@ class MainWindow(QMainWindow):
                 "Flint \u2014 Done" if succeeded else "Flint"
             )
             if succeeded:
+                if warning:
+                    tray_message = (
+                        "The image was written, but the TPM bypass is "
+                        "incomplete."
+                    )
+                    tray_icon = QSystemTrayIcon.MessageIcon.Warning
+                else:
+                    tray_message = "The image was " + (
+                        "verified." if verified_sha else "written."
+                    )
+                    tray_icon = QSystemTrayIcon.MessageIcon.Information
                 self._tray.showMessage(
                     "Flint \u2014 Flash finished",
-                    "The image was "
-                    + ("verified." if verified_sha else "written.")
-                    + " Click the tray icon to open Flint.",
-                    QSystemTrayIcon.MessageIcon.Information,
+                    tray_message + " Click the tray icon to open Flint.",
+                    tray_icon,
                     4000,
                 )
             elif error_text == "cancelled":
@@ -6960,7 +6994,26 @@ class MainWindow(QMainWindow):
                 )
 
         if succeeded:
-            if skipped_verify:
+            if warning:
+                kind = "warning"
+                title = "Flash complete \u2014 TPM bypass incomplete"
+                detail = warning
+                retry_letter = ""
+                if target is not None:
+                    raw_letters = target.get("letters") or (
+                        [target["letter"]] if target.get("letter") else []
+                    )
+                    if raw_letters:
+                        retry_letter = (
+                            str(raw_letters[0]).strip().rstrip(":\\/").upper()
+                        )
+                if retry_letter and "bypass-tpm --drive" not in detail:
+                    detail += (
+                        "\n\nRetry the patch with "
+                        f"`flint bypass-tpm --drive {retry_letter}:` \u2014 "
+                        "no rewrite is needed."
+                    )
+            elif skipped_verify:
                 kind = "warning"
                 title = "Flash complete \u2014 not verified"
                 detail = skipped_note or (

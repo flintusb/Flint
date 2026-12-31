@@ -88,6 +88,7 @@ def _cmd_flash(opts: dict[str, object]) -> int:
         _cli._eprint(f"  resume: {bool(opts.get('resume'))}")
         return _cli._result("ok", "dry run — no changes made", _cli.EXIT_OK)
     verify = bool(opts.get("verify")) or _cli._env_flag("FLINT_VERIFY")
+    warning_message = ""
     with _cli.ExitStack() as stack:
         # B04: an archive is never written raw — extract it to a temp file,
         # flash the extracted payload and let the context manager delete it.
@@ -172,7 +173,11 @@ def _cmd_flash(opts: dict[str, object]) -> int:
         started = _cli.time.monotonic()
         ok, message = _cli._run_worker(worker)
         _cli._record_flash_history(
-            drive, image, started=started, ok=ok, verify=verify
+            drive,
+            image,
+            started=started,
+            ok=ok,
+            verify=verify and not message,
         )
         if not ok:
             return _cli._result(
@@ -180,14 +185,92 @@ def _cmd_flash(opts: dict[str, object]) -> int:
                 message,
                 _cli.EXIT_CANCELLED if message == "cancelled" else _cli.EXIT_FAIL,
             )
+        warning_message = message
     if opts.get("copy-report"):
         _cli._copy_to_clipboard(f"Flint flash: {_cli.os.path.basename(image)} -> {_cli._serial_of(drive)}")
+    if warning_message:
+        # The copy itself succeeded; only an optional post-copy step (TPM
+        # bypass) needs attention. This is a copy-complete warning, not a
+        # failed or resumable flash.
+        return _cli._result("warning", warning_message, _cli.EXIT_OK)
     # L08: exactly one read-back pass. When verify was requested the writer
     # already read the drive back and reported a failure as a failed flash,
     # so a second VerifyWorker pass would only double the work.
     if not verify:
         return _cli._result("ok", "flashed", _cli.EXIT_OK)
     return _cli._result("ok", "flashed and verified", _cli.EXIT_OK)
+
+
+def _cmd_bypass_tpm(opts: dict[str, object]) -> int:
+    """Retry the TPM bypass patch on an already-written Windows USB drive."""
+    from core.tpm_bypass import (
+        TpmBypassError,
+        patch_boot_wim_on_usb,
+        preflight_error,
+    )
+
+    missing = _cli._missing(opts, "drive", "serial|letter|path")
+    if missing:
+        return _cli._result("fail", missing, _cli.EXIT_USAGE)
+    problem = preflight_error()
+    if problem:
+        return _cli._result("fail", problem, _cli.EXIT_USAGE)
+    drives = _cli._detect_drives()
+    drive = _cli._resolve_drive(str(opts.get("drive", "")), drives)
+    if drive is None:
+        return _cli._result(
+            "fail",
+            "drive not found \u2014 run 'flint list' to see available drives",
+            _cli.EXIT_USAGE,
+        )
+    if _cli._is_system_disk(drive):
+        return _cli._result(
+            "fail",
+            "refusing to modify the system disk (the OS is running from this drive)",
+            _cli.EXIT_USAGE,
+        )
+    raw_letters = drive.get("letters") or (
+        [drive["letter"]] if drive.get("letter") else []
+    )
+    letters = [
+        str(letter).strip().rstrip(":\\/").upper()
+        for letter in raw_letters
+        if str(letter).strip()
+    ]
+    letters = [letter for letter in letters if letter]
+    if not letters:
+        return _cli._result(
+            "fail",
+            "drive has no mounted volume letter \u2014 cannot locate "
+            "sources\\boot.wim",
+            _cli.EXIT_USAGE,
+        )
+    letter = next(
+        (
+            candidate
+            for candidate in letters
+            if _cli.os.path.isfile(
+                f"{candidate}:\\sources\\boot.wim"
+            )
+        ),
+        None,
+    )
+    if letter is None:
+        return _cli._result(
+            "fail",
+            f"sources\\boot.wim not found on {letters[0]}: \u2014 "
+            "this drive is not Windows Setup media",
+            _cli.EXIT_FAIL,
+        )
+    try:
+        patch_boot_wim_on_usb(letter)
+    except TpmBypassError as exc:
+        return _cli._result("fail", str(exc), _cli.EXIT_FAIL)
+    return _cli._result(
+        "ok",
+        f"TPM bypass applied to sources\\boot.wim on {letter}:",
+        _cli.EXIT_OK,
+    )
 
 
 def _cmd_wipe(opts: dict[str, object]) -> int:
@@ -397,6 +480,7 @@ def _cmd_queue(opts: dict[str, object]) -> int:
         _cli._eprint(f"  partition-scheme: {partition_scheme}")
         _cli._eprint(f"  filesystem: {filesystem}")
         return _cli._result("ok", "dry run — no changes made", _cli.EXIT_OK)
+    queue_warnings: list[str] = []
     for index, image in enumerate(images, 1):
         _cli._eprint(f"--- queue {index}/{len(images)}: {_cli.os.path.basename(image)}")
         # B04: each archive is extracted right before its own write and the
@@ -438,7 +522,11 @@ def _cmd_queue(opts: dict[str, object]) -> int:
             started = _cli.time.monotonic()
             ok, message = _cli._run_worker(worker)
             _cli._record_flash_history(
-                drive, image, started=started, ok=ok, verify=verify
+                drive,
+                image,
+                started=started,
+                ok=ok,
+                verify=verify and not message,
             )
         if not ok:
             return _cli._result(
@@ -446,6 +534,15 @@ def _cmd_queue(opts: dict[str, object]) -> int:
                 f"queue stopped at {image} ({message})",
                 _cli.EXIT_CANCELLED if message == "cancelled" else _cli.EXIT_FAIL,
             )
+        if message:
+            queue_warnings.append(f"{_cli.os.path.basename(image)}: {message}")
+    if queue_warnings:
+        return _cli._result(
+            "warning",
+            f"queue complete ({len(images)} images) with warnings: "
+            + "; ".join(queue_warnings),
+            _cli.EXIT_OK,
+        )
     return _cli._result("ok", f"queue complete ({len(images)} images)", _cli.EXIT_OK)
 
 
@@ -511,6 +608,7 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
         return _cli._result("fail", "--parallel must be a number from 1 to 8", _cli.EXIT_USAGE)
 
     session = FleetSession(images=images)
+    fleet_warnings: list[str] = []
     skip = bool(opts.get("skip-flashed"))
     verify = bool(opts.get("verify")) or _cli._env_flag("FLINT_VERIFY")
     filesystem = str(opts.get("filesystem", "fat32"))
@@ -607,6 +705,14 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                         fingerprint = str(
                             drive.get("serial") or drive.get("physical_path")
                         )
+                        options: dict[str, Any] = {
+                            "chunk_size": 8 * 1024 * 1024,
+                            "verify_after_write": verify,
+                            "verify_sha256": True,
+                            "bad_block_scan": False,
+                        }
+                        if opts.get("bypass-tpm"):
+                            options["bypass_tpm"] = True
                         manifest = JobManifest(
                             source_path=image,
                             source_size=image_size,
@@ -617,12 +723,7 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                             origin_sha256=digest if compressed else None,
                             target_fingerprint=fingerprint,
                             target_size=capacity,
-                            options={
-                                "chunk_size": 8 * 1024 * 1024,
-                                "verify_after_write": verify,
-                                "verify_sha256": True,
-                                "bad_block_scan": False,
-                            },
+                            options=options,
                             state="queued",
                         )
                         path = APP_DIR / "jobs" / f"{manifest.job_id}.json"
@@ -706,10 +807,12 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                                     image,
                                     started=started,
                                     ok=ok,
-                                    verify=verify,
+                                    verify=verify and not message,
                                 )
                             if not ok:
                                 raise RuntimeError(message)
+                            if message:
+                                job.manifest.warning = message
 
                     campaign = Campaign(jobs, max_workers=parallel)
                     counts = CampaignRunner(campaign, run_campaign_job).run()
@@ -725,6 +828,12 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                             f"{counts['cancelled']} cancelled",
                             _cli.EXIT_FAIL,
                         )
+                    for job in jobs:
+                        if job.manifest.warning:
+                            fleet_warnings.append(
+                                f"{job.manifest.target_fingerprint}: "
+                                f"{job.manifest.warning}"
+                            )
                     for drive in candidates:
                         session.mark_flashed(drive)
                     _cli._eprint(
@@ -790,7 +899,11 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                     started = _cli.time.monotonic()
                     ok, message = _cli._run_worker(worker)
                     _cli._record_flash_history(
-                        drive, image, started=started, ok=ok, verify=verify
+                        drive,
+                        image,
+                        started=started,
+                        ok=ok,
+                        verify=verify and not message,
                     )
                 if not ok:
                     # C03: record the failed image on the session before
@@ -801,6 +914,8 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                         f"fleet stopped at {image} ({message})",
                         _cli.EXIT_CANCELLED if message == "cancelled" else _cli.EXIT_FAIL,
                     )
+                if message:
+                    fleet_warnings.append(f"{serial}: {message}")
             session.mark_flashed(drive)
             _cli._eprint(
                 f"--- {session.done_count} drive(s) flashed, "
@@ -812,8 +927,15 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
             f"interrupted after {session.done_count} drive(s) flashed",
             _cli.EXIT_CANCELLED,
         )
+    if fleet_warnings:
+        return _cli._result(
+            "warning",
+            f"fleet complete: {session.done_count} drive(s) flashed with "
+            "warnings: " + "; ".join(fleet_warnings),
+            _cli.EXIT_OK,
+        )
     return _cli._result(
         "ok", f"fleet complete: {session.done_count} drive(s) flashed", _cli.EXIT_OK
     )
 
-__all__ = ['_cmd_flash', '_cmd_flash_all', '_cmd_queue', '_cmd_wipe', 'parse_queue_file']
+__all__ = ['_cmd_bypass_tpm', '_cmd_flash', '_cmd_flash_all', '_cmd_queue', '_cmd_wipe', 'parse_queue_file']

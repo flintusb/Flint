@@ -103,6 +103,7 @@ class Output:
             icons = {
                 "ok": ("\u2713", "32"),
                 "fail": ("\u2717", "31"),
+                "warning": ("\u26a0", "33"),
                 "canceled": ("\u26a0", "33"),
                 "cancelled": ("\u26a0", "33"),
             }

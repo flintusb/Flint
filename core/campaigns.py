@@ -89,6 +89,7 @@ class CampaignRunner:
             return
         job.manifest.state = "writing"
         job.manifest.error = None
+        job.manifest.warning = None
         self._publish(job)
         try:
             self.worker(job)

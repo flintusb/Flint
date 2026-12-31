@@ -178,6 +178,139 @@ def test_flash_success_popup(qapp, tmp_path, monkeypatch):
         w._shutdown()
 
 
+def test_flash_tpm_warning_popup_and_report(qapp, tmp_path, monkeypatch):
+    """L13: a copy-complete TPM failure is a warning success, not an error."""
+    from PyQt6.QtWidgets import QSystemTrayIcon
+
+    import ui.window as window_mod
+
+    w = _make_window(qapp, tmp_path)
+    try:
+        calls = _capture(monkeypatch)
+        captured: dict = {}
+
+        def fake_flash_report(
+            iso_name, drive_model, duration_seconds, verified, success, **kwargs
+        ):
+            captured.update(kwargs)
+            captured["verified"] = verified
+            captured["success"] = success
+            return {"iso": iso_name, "operation": "flash"}
+
+        monkeypatch.setattr(window_mod, "flash_report", fake_flash_report)
+        monkeypatch.setattr(
+            window_mod,
+            "append_audited_history",
+            lambda report: captured.setdefault("report", report),
+        )
+        monkeypatch.setattr(
+            window_mod, "probe_bootability", lambda path: {"status": "failed"}
+        )
+
+        class _Tray:
+            def __init__(self) -> None:
+                self.messages: list[tuple] = []
+
+            def setToolTip(self, text: str) -> None:
+                pass
+
+            def showMessage(self, title, message, icon, ms) -> None:
+                self.messages.append((title, message, icon))
+
+        tray = _Tray()
+        w._tray = tray
+        image = tmp_path / "win.iso"
+        image.write_bytes(b"data")
+        w._active_write_image = str(image)
+        w._active_write_drive = {
+            "model": "TestDrive",
+            "name": "TestDrive",
+            "letter": "E:",
+            "letters": ["E:"],
+            "serial": "S9",
+            "physical_path": r"\\.\PHYSICALDRIVE9",
+        }
+        w._write_duration = 1.0
+
+        w._finish_flash(
+            True,
+            "",
+            None,
+            warning="TPM bypass could not patch sources\\boot.wim on X: boom.",
+        )
+
+        assert len(calls) == 1
+        assert calls[0]["kind"] == "warning"
+        assert "TPM bypass" in calls[0]["title"]
+        assert "boom." in calls[0]["message"]
+        assert "flint bypass-tpm --drive E:" in calls[0]["message"]
+        assert w._done_label.text() == "Flash complete"
+        assert captured["verified"] is False
+        assert captured["success"] is True
+        assert captured["report"]["operation"] == "flash"
+        assert tray.messages
+        assert "TPM bypass is incomplete" in tray.messages[-1][1]
+        assert tray.messages[-1][2] == QSystemTrayIcon.MessageIcon.Warning
+    finally:
+        w._shutdown()
+
+
+def test_write_warning_signal_routes_to_warning_flash(qapp, tmp_path, monkeypatch):
+    """L13: writer.warning is remembered and turned into the copy-complete
+    warning when done arrives with no message; it is reset per write."""
+    import ui.window as window_mod
+
+    w = _make_window(qapp, tmp_path)
+    try:
+        calls = _capture(monkeypatch)
+        monkeypatch.setattr(window_mod, "probe_bootability", lambda path: {"status": "failed"})
+        image = tmp_path / "win.iso"
+        image.write_bytes(b"data")
+        drive = {
+            "model": "TestDrive",
+            "name": "TestDrive",
+            "letter": "E:",
+            "letters": ["E:"],
+            "serial": "S9",
+            "physical_path": r"\\.\PHYSICALDRIVE9",
+        }
+        w._active_write_image = str(image)
+        w._active_write_drive = drive
+        w._write_duration = 1.0
+        w._write_was_filecopy = True
+        controller = w._write_controller
+        controller.warning = "stale warning"
+        controller.prepare_write(
+            started=0.0,
+            payload=(),
+            verification=False,
+            image=str(image),
+        )
+        assert controller.warning is None
+
+        worker = object()
+        controller.attach_writer(worker)
+        monkeypatch.setattr(w, "_retire", lambda _worker: None)
+        warning_text = (
+            "TPM bypass could not patch sources\\boot.wim on E: boom. "
+            "Only the TPM bypass is missing \u2014 the copied image is "
+            "intact and does not need to be rewritten. Retry the patch "
+            "with `flint bypass-tpm --drive E:`."
+        )
+        w._on_write_warning(warning_text)
+        w._on_write_finished(True, "", worker)  # type: ignore[arg-type]
+
+        assert len(calls) == 1
+        assert calls[0]["kind"] == "warning"
+        assert "TPM bypass" in calls[0]["title"]
+        assert warning_text in calls[0]["message"]
+        assert calls[0]["message"].count("flint bypass-tpm --drive E:") == 1
+        assert w._write_warning is None
+        assert w._done_label.text() == "Flash complete"
+    finally:
+        w._shutdown()
+
+
 def test_flash_cancel_popup(qapp, tmp_path, monkeypatch):
     w = _make_window(qapp, tmp_path)
     try:

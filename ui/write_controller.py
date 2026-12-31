@@ -44,6 +44,7 @@ class WriteController(QObject):
         self.retry_payload: tuple[Any, ...] | None = None
         self.active_image = ""
         self.note: str | None = None
+        self.warning: str | None = None
 
     def prepare_write(
         self,
@@ -65,6 +66,7 @@ class WriteController(QObject):
         self.active_image = image
         self.was_filecopy = False
         self.note = None
+        self.warning = None
 
     def attach_writer(self, worker: Any) -> None:
         """Keep the live writer owned until its completion signal is handled."""

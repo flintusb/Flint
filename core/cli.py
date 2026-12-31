@@ -5,6 +5,7 @@ compat alias)::
 
     flint list
     flint flash  --image <file> --drive <serial|letter|path> --confirm <serial> [--verify] [--resume]
+    flint bypass-tpm --drive <serial|letter|path>
     flint verify --drive <serial|letter|path> [--sha256 <hex> --image <file>]
     flint wipe   --drive <serial|letter|path> --confirm <serial> [--method zero|random|nist|dod]
     flint backup --drive <serial|letter|path> --out <file> [--confirm <serial>]
@@ -272,6 +273,7 @@ from core.commands.parser import (
 )
 from core.commands.storage import _cmd_backup, _cmd_clone
 from core.commands.write import (
+    _cmd_bypass_tpm,
     _cmd_flash,
     _cmd_flash_all,
     _cmd_queue,
@@ -317,6 +319,7 @@ from core.elevation import (
 _COMMANDS = {
     "list": _cmd_list,
     "flash": _cmd_flash,
+    "bypass-tpm": _cmd_bypass_tpm,
     "verify": _cmd_verify,
     "wipe": _cmd_wipe,
     "backup": _cmd_backup,
@@ -582,6 +585,7 @@ __all__ = [
     "_check_fake_drive",
     "_check_sidecar",
     "_cmd_backup",
+    "_cmd_bypass_tpm",
     "_cmd_clone",
     "_cmd_completions",
     "_cmd_deploy",

@@ -187,9 +187,13 @@ def test_patch_boot_wim_mount_failure_says_copy_completed(
         tpm_bypass.patch_boot_wim_on_usb("E")
 
     message = str(excinfo.value)
-    assert "after the image was copied" in message
-    assert "reported as failed even though the copy completed" in message
-    assert "re-running the flash" in message
+    assert "TPM bypass could not patch" in message
+    assert "copied image is intact" in message
+    assert "flint bypass-tpm --drive E:" in message
+    # The old wording reported a completed copy as failed.
+    assert "after the image was copied" not in message
+    assert "reported as failed" not in message
+    assert "re-running the flash" not in message
 
 
 @patch("core.tpm_bypass.os.path.isfile", return_value=True)
@@ -208,12 +212,15 @@ def test_patch_boot_wim_unmounts_when_inject_fails(
         tpm_bypass.patch_boot_wim_on_usb("E")
 
     mock_unmount.assert_called_once()
-    assert "labconfig denied" in str(excinfo.value)
-    assert "after the image was copied" in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "labconfig denied" in message
+    assert "copied image is intact" in message
+    assert "flint bypass-tpm --drive E:" in message
     assert excinfo.value.cleanup_ok is True
 
 
 @patch("core.tpm_bypass.os.path.isfile", return_value=True)
+@patch("core.tpm_bypass._cleanup_wim")
 @patch("core.tpm_bypass._unmount")
 @patch("core.tpm_bypass._inject_registry")
 @patch("core.tpm_bypass._mount")
@@ -221,11 +228,15 @@ def test_patch_boot_wim_keeps_cause_when_unmount_fails(
     mock_mount: MagicMock,
     mock_inject: MagicMock,
     mock_unmount: MagicMock,
+    mock_cleanup: MagicMock,
     mock_isfile: MagicMock,
 ) -> None:
     mock_inject.side_effect = tpm_bypass.TpmBypassError("labconfig denied")
     mock_unmount.side_effect = tpm_bypass.subprocess.CalledProcessError(
-        1, ["dism.exe"], stderr="the image is in use"
+        1, ["dism.exe", "/Unmount-Image"], stderr="the image is in use"
+    )
+    mock_cleanup.return_value = tpm_bypass.subprocess.CalledProcessError(
+        1, ["dism.exe", "/Cleanup-WIM"], stderr="still mounted"
     )
 
     with pytest.raises(tpm_bypass.TpmBypassError) as excinfo:
@@ -234,8 +245,38 @@ def test_patch_boot_wim_keeps_cause_when_unmount_fails(
     message = str(excinfo.value)
     assert "labconfig denied" in message
     assert "could not unmount" in message
+    assert "Cleanup-WIM" in message
+    assert "also failed" in message
+    assert "flint bypass-tpm --drive E:" in message
     assert excinfo.value.cleanup_ok is False
-    assert "cleanup-wim" in message
+    mock_cleanup.assert_called_once_with()
+
+
+@patch("core.tpm_bypass.os.path.isfile", return_value=True)
+@patch("core.tpm_bypass._cleanup_wim", return_value=None)
+@patch("core.tpm_bypass._unmount")
+@patch("core.tpm_bypass._inject_registry")
+@patch("core.tpm_bypass._mount")
+def test_patch_boot_wim_cleanup_releases_stuck_mount(
+    mock_mount: MagicMock,
+    mock_inject: MagicMock,
+    mock_unmount: MagicMock,
+    mock_cleanup: MagicMock,
+    mock_isfile: MagicMock,
+) -> None:
+    mock_unmount.side_effect = tpm_bypass.subprocess.CalledProcessError(
+        1, ["dism.exe", "/Unmount-Image"], stderr="the image is in use"
+    )
+
+    with pytest.raises(tpm_bypass.TpmBypassError) as excinfo:
+        tpm_bypass.patch_boot_wim_on_usb("E")
+
+    message = str(excinfo.value)
+    assert "could not unmount" in message
+    assert "Cleanup-WIM` released the leftover mount" in message
+    assert excinfo.value.cleanup_ok is True
+    assert "flint bypass-tpm --drive E:" in message
+    mock_cleanup.assert_called_once_with()
 
 
 @patch("core.tpm_bypass.os.path.isfile", return_value=True)
@@ -274,3 +315,152 @@ def test_unload_hive_retries_then_gives_up(
     assert isinstance(error, tpm_bypass.subprocess.CalledProcessError)
     assert mock_run.call_count == tpm_bypass._UNLOAD_RETRIES
 
+
+# ---------------------------------------------------------------------------
+# preflight: fail before the target is touched when DISM/WIM tools are absent
+# ---------------------------------------------------------------------------
+
+
+def test_prerequisite_files_cover_dism_and_wim_components() -> None:
+    names = {name for name, _ in tpm_bypass._prerequisite_files()}
+    assert names == {
+        "dism.exe",
+        "reg.exe",
+        "wimgapi.dll",
+        "wimserv.exe",
+        r"drivers\wimmount.sys",
+        r"drivers\wof.sys",
+    }
+
+
+def test_missing_prerequisites_reports_absent_components(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    present = {
+        os.path.join(tpm_bypass._SYSTEM32, "dism.exe"),
+        os.path.join(tpm_bypass._SYSTEM32, "reg.exe"),
+    }
+    monkeypatch.setattr(
+        tpm_bypass.os.path,
+        "isfile",
+        lambda path: path in present,
+    )
+
+    missing = tpm_bypass.missing_prerequisites()
+    assert "dism.exe" not in missing
+    assert "reg.exe" not in missing
+    assert "wimgapi.dll" in missing
+    assert "wimserv.exe" in missing
+    assert r"drivers\wimmount.sys" in missing
+    assert r"drivers\wof.sys" in missing
+
+    problem = tpm_bypass.preflight_error()
+    assert problem is not None
+    assert "wimgapi.dll" in problem
+    assert "DISM" in problem
+
+
+def test_preflight_error_is_none_when_all_prerequisites_exist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tpm_bypass.os.path, "isfile", lambda path: True)
+    assert tpm_bypass.missing_prerequisites() == []
+    assert tpm_bypass.preflight_error() is None
+
+
+# ---------------------------------------------------------------------------
+# unmount retry with exponential backoff, then Cleanup-WIM
+# ---------------------------------------------------------------------------
+
+
+@patch("core.tpm_bypass.subprocess.run")
+def test_unmount_retries_with_backoff_then_succeeds(
+    mock_run: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(tpm_bypass.time, "sleep", sleeps.append)
+    failure = tpm_bypass.subprocess.CalledProcessError(
+        1, ["dism.exe", "/Unmount-Image"], stderr="in use"
+    )
+    mock_run.side_effect = [failure, failure, MagicMock(returncode=0)]
+
+    tpm_bypass._unmount("C:\\mount")
+
+    assert mock_run.call_count == tpm_bypass._UNMOUNT_RETRIES
+    assert sleeps == [
+        tpm_bypass._UNMOUNT_RETRY_DELAY,
+        tpm_bypass._UNMOUNT_RETRY_DELAY * 2,
+    ]
+
+
+@patch("core.tpm_bypass.subprocess.run")
+def test_unmount_retries_then_raises_last_failure(
+    mock_run: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(tpm_bypass.time, "sleep", sleeps.append)
+    failure = tpm_bypass.subprocess.CalledProcessError(
+        1, ["dism.exe", "/Unmount-Image"], stderr="in use"
+    )
+    mock_run.side_effect = failure
+
+    with pytest.raises(tpm_bypass.subprocess.CalledProcessError) as excinfo:
+        tpm_bypass._unmount("C:\\mount")
+
+    assert excinfo.value is failure
+    assert mock_run.call_count == tpm_bypass._UNMOUNT_RETRIES
+    assert sleeps == [
+        tpm_bypass._UNMOUNT_RETRY_DELAY,
+        tpm_bypass._UNMOUNT_RETRY_DELAY * 2,
+    ]
+
+
+@patch("core.tpm_bypass.subprocess.run")
+def test_cleanup_wim_runs_dism_and_reports_success(
+    mock_run: MagicMock,
+) -> None:
+    mock_run.return_value = MagicMock(returncode=0)
+
+    assert tpm_bypass._cleanup_wim() is None
+    argv = mock_run.call_args[0][0]
+    assert argv == [tpm_bypass._DISM, "/Cleanup-WIM"]
+
+
+@patch("core.tpm_bypass.subprocess.run")
+def test_cleanup_wim_returns_failure_instead_of_raising(
+    mock_run: MagicMock,
+) -> None:
+    failure = tpm_bypass.subprocess.CalledProcessError(
+        1, ["dism.exe", "/Cleanup-WIM"], stderr="still mounted"
+    )
+    mock_run.side_effect = failure
+
+    assert tpm_bypass._cleanup_wim() is failure
+
+
+@patch("core.tpm_bypass._cleanup_wim")
+@patch("core.tpm_bypass._unmount")
+@patch("core.tpm_bypass._inject_registry")
+@patch("core.tpm_bypass._mount")
+def test_apply_patch_folds_cleanup_failure_into_cleanup_ok(
+    mock_mount: MagicMock,
+    mock_inject: MagicMock,
+    mock_unmount: MagicMock,
+    mock_cleanup: MagicMock,
+) -> None:
+    mock_unmount.side_effect = tpm_bypass.subprocess.CalledProcessError(
+        1, ["dism.exe", "/Unmount-Image"], stderr="in use"
+    )
+    mock_cleanup.return_value = tpm_bypass.subprocess.CalledProcessError(
+        1, ["dism.exe", "/Cleanup-WIM"], stderr="stuck"
+    )
+
+    error = tpm_bypass._apply_patch("E:\\sources\\boot.wim", "C:\\mount")
+
+    assert error is not None
+    assert error.cleanup_ok is False
+    assert "Cleanup-WIM" in str(error)
+    mock_inject.assert_called_once()
+    mock_cleanup.assert_called_once_with()

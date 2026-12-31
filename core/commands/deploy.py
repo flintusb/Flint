@@ -43,16 +43,20 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                     "state": manifest.state,
                     "checkpoint": manifest.checkpoint_bytes,
                     "error": manifest.error,
+                    "warning": manifest.warning,
                 }
             )
         if _cli._JSON:
             _cli._emit_json(type="deployment_jobs", jobs=records)
         else:
             for record in records:
-                _cli._print(
+                line = (
                     f"JOB {record['job']} {record['state']} "
                     f"target={record['target']} checkpoint={record['checkpoint']}"
                 )
+                if record["warning"]:
+                    line += f" warning={record['warning']}"
+                _cli._print(line)
         return _cli._result("ok", f"{len(records)} deployment job(s)", _cli.EXIT_OK)
 
     if opts.get("cancel") or opts.get("retry") or opts.get("run"):
@@ -91,7 +95,13 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
             rejected = _cli._prepare_images([source])
             if rejected is not None:
                 return rejected
-            bypass_error = _cli._bypass_tpm_error(opts, [source])
+            bypass_tpm = bool(
+                manifest.options.get("bypass_tpm") or opts.get("bypass-tpm")
+            )
+            bypass_opts = (
+                {**opts, "bypass-tpm": True} if bypass_tpm else opts
+            )
+            bypass_error = _cli._bypass_tpm_error(bypass_opts, [source])
             if bypass_error:
                 return _cli._result("fail", bypass_error, _cli.EXIT_USAGE)
             drives = _cli._detect_drives()
@@ -156,7 +166,9 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                         f"could not decompress {_cli.os.path.basename(source)}: {exc}",
                         _cli.EXIT_FAIL,
                     )
-                bypass_error = _cli._bypass_tpm_error(opts, [write_image])
+                bypass_error = _cli._bypass_tpm_error(
+                    bypass_opts, [write_image]
+                )
                 if bypass_error:
                     return _cli._result("fail", bypass_error, _cli.EXIT_USAGE)
                 # A-04/A-07: authoritative payload checks before any write.
@@ -186,6 +198,7 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                     verify_sha256=bool(options.get("verify_sha256", True)),
                     bad_block_scan=bool(options.get("bad_block_scan", False)),
                     write_mode=write_mode,
+                    bypass_tpm=bypass_tpm,
                     resume=True,
                     target_fingerprint=manifest.target_fingerprint,
                     manifest_path=str(path),
@@ -196,6 +209,7 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                 )
                 manifest.state = "writing"
                 manifest.error = None
+                manifest.warning = None
                 save_manifest(path, manifest)
                 started = _cli.time.monotonic()
                 ok, message = _cli._run_worker(worker)
@@ -204,15 +218,25 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                     source,
                     started=started,
                     ok=ok,
-                    verify=bool(options.get("verify_after_write", False)),
+                    verify=bool(options.get("verify_after_write", False))
+                    and not message,
                 )
             if ok:
                 manifest.state = "passed"
                 manifest.error = None
+                manifest.warning = message or None
             else:
                 manifest.state = "resumable" if message != "cancelled" else "cancelled"
                 manifest.error = message
+                manifest.warning = None
             save_manifest(path, manifest)
+            if ok and message:
+                return _cli._result(
+                    "warning",
+                    f"deployment job completed with warning: {job_id} "
+                    f"\u2014 {message}",
+                    _cli.EXIT_OK,
+                )
             return _cli._result(
                 "ok" if ok else ("canceled" if message == "cancelled" else "fail"),
                 f"deployment job {'completed' if ok else 'failed'}: {job_id}"
@@ -224,6 +248,7 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
             return _cli._result("fail", f"job is not retryable: {manifest.state}", _cli.EXIT_USAGE)
         manifest.state = "queued"
         manifest.error = None
+        manifest.warning = None
         save_manifest(path, manifest)
         return _cli._result("ok", f"deployment job queued: {job_id}", _cli.EXIT_OK)
 
@@ -309,6 +334,8 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
         "verify_sha256": True,
         "bad_block_scan": False,
     }
+    if opts.get("bypass-tpm"):
+        options["bypass_tpm"] = True
     jobs: list[CampaignJob] = []
     for drive in selected:
         capacity = _cli._drive_capacity(drive)
@@ -349,7 +376,14 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                 raise RuntimeError(
                     f"could not decompress {_cli.os.path.basename(image)}: {exc}"
                 ) from exc
-            problem = _cli._bypass_tpm_error(opts, [write_image])
+            job_bypass = bool(
+                opts.get("bypass-tpm")
+                or job.manifest.options.get("bypass_tpm")
+            )
+            job_bypass_opts = (
+                {**opts, "bypass-tpm": True} if job_bypass else opts
+            )
+            problem = _cli._bypass_tpm_error(job_bypass_opts, [write_image])
             if problem:
                 raise RuntimeError(problem)
             # A-04/A-07: re-check against the extracted payload before the
@@ -369,7 +403,7 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                 filesystem=filesystem,
                 write_mode=write_mode,
                 verify_after_write=verify,
-                bypass_tpm=bool(opts.get("bypass-tpm")),
+                bypass_tpm=job_bypass,
                 target_fingerprint=job.manifest.target_fingerprint,
                 manifest_path=job.manifest_path,
                 cancel_event=job.cancel_event,
@@ -378,10 +412,16 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
             started = _cli.time.monotonic()
             ok, message = _cli._run_worker(worker)
             _cli._record_flash_history(
-                drive, image, started=started, ok=ok, verify=verify
+                drive,
+                image,
+                started=started,
+                ok=ok,
+                verify=verify and not message,
             )
         if not ok:
             raise RuntimeError(message)
+        if message:
+            job.manifest.warning = message
 
     def publish(job: CampaignJob) -> None:
         if _cli._JSON:
@@ -410,6 +450,18 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
             f"deploy complete: {counts['passed']} passed, "
             f"{counts['failed']} failed, {counts['cancelled']} cancelled",
             _cli.EXIT_FAIL,
+        )
+    warnings = [
+        f"{job.manifest.target_fingerprint}: {job.manifest.warning}"
+        for job in jobs
+        if job.manifest.warning
+    ]
+    if warnings:
+        return _cli._result(
+            "warning",
+            f"deploy complete: {counts['passed']} target(s) passed with "
+            "warnings: " + "; ".join(warnings),
+            _cli.EXIT_OK,
         )
     return _cli._result("ok", f"deploy complete: {counts['passed']} target(s) passed", _cli.EXIT_OK)
 

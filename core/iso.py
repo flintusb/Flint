@@ -341,3 +341,16 @@ def detect_windows_iso(path: str) -> bool:
         needles.append(name.encode("ascii"))
         needles.append(_utf16(name))
     return _scan_raw(path, needles)
+
+
+def has_boot_wim(path: str) -> bool:
+    """True when the image carries ``sources/boot.wim`` (Windows Setup).
+
+    Checks the ISO9660 bridge tree first, then falls back to a raw scan of
+    the leading region for ASCII/UTF-16LE ``boot.wim`` because pure-UDF
+    images do not expose paths through :func:`list_iso_paths`.
+    """
+    if "sources/boot.wim" in list_iso_paths(path):
+        return True
+    needles = [b"boot.wim", _utf16("boot.wim")]
+    return _scan_raw(path, needles)

@@ -134,6 +134,15 @@ _COMMAND_HELP: dict[str, str] = {
         "  --quiet                suppress progress and informational messages\n"
         "  Example: flint flash --image C:\\images\\ubuntu-24.04.iso --drive E: --confirm 4C530001270509112345\n"
     ),
+    "bypass-tpm": (
+        "flint bypass-tpm --drive <serial|letter|path>\n"
+        "  Retry the Windows 11 TPM / Secure Boot / RAM bypass patch on\n"
+        "  sources\\boot.wim of an already-written Windows Setup USB drive.\n"
+        "  Non-destructive: it does not repartition or rewrite the drive, and\n"
+        "  is only needed when a file-copy flash reported the bypass as\n"
+        "  incomplete. Requires elevation (DISM WIM mounting).\n"
+        "  Example: flint bypass-tpm --drive E:\n"
+    ),
     "verify": (
         "flint verify --drive <serial|letter|path>\n"
         "             [--sha256 <hex> --image <file>]\n"
@@ -281,6 +290,7 @@ _COMMAND_HELP: dict[str, str] = {
 _COMMAND_SUMMARY: dict[str, str] = {
     "list": "List removable drives with the serial --confirm expects",
     "flash": "Write an image to a drive, erasing everything on it",
+    "bypass-tpm": "Retry the TPM bypass patch on a written Windows USB drive",
     "verify": "Verify a drive against a SHA-256 checksum or scan for bad blocks",
     "wipe": "Erase a drive (zero, random, nist, or DoD passes)",
     "backup": "Copy a drive byte-for-byte into an image file",
@@ -297,7 +307,7 @@ _COMMAND_SUMMARY: dict[str, str] = {
 }
 
 _OVERVIEW_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Write images", ("flash", "queue", "flash-all", "deploy")),
+    ("Write images", ("flash", "queue", "flash-all", "deploy", "bypass-tpm")),
     ("Inspect drives & media", ("list", "scan", "verify", "doctor")),
     ("Maintain drives", ("wipe", "backup", "clone", "report")),
     ("App & shell", ("launch", "completions", "help")),
@@ -323,6 +333,7 @@ _COMMAND_OPTS: dict[str, frozenset[str]] = {
             "quiet",
         }
     ),
+    "bypass-tpm": frozenset({"drive", "quiet"}),
     "verify": frozenset({"drive", "sha256", "image", "quiet"}),
     "wipe": frozenset({"drive", "confirm", "yes", "method", "dry-run", "quiet"}),
     "backup": frozenset(

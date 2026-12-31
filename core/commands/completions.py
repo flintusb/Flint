@@ -7,7 +7,7 @@ _POWERSHELL_COMPLETION = """# flint PowerShell completion
 # Save to $PROFILE:  flint completions | Out-File -Append $PROFILE
 Register-ArgumentCompleter -CommandName flint -Native -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $commands = @('list','flash','verify','wipe','backup','clone','queue','flash-all','deploy','doctor','report','completions','scan','launch','help','--version')
+    $commands = @('list','flash','bypass-tpm','verify','wipe','backup','clone','queue','flash-all','deploy','doctor','report','completions','scan','launch','help','--version')
     $options  = @(__PS_OPTIONS__)
     try {
         $raw = & flint list --json 2>$null
@@ -58,7 +58,7 @@ _flint_completions() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands='list flash verify wipe backup clone queue flash-all deploy doctor report completions scan launch help'
+    commands='list flash bypass-tpm verify wipe backup clone queue flash-all deploy doctor report completions scan launch help'
     options='__BASH_OPTIONS__'
 
     if [[ ${cur} == -* ]]; then

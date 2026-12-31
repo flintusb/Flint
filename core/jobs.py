@@ -40,6 +40,10 @@ class JobManifest:
     state: str = "queued"
     checkpoint_bytes: int = 0
     error: str | None = None
+    # Copy-complete outcome that still needs attention (e.g. post-copy TPM
+    # bypass patch failure): the job passed, but the operator must retry the
+    # patch with `flint bypass-tpm --drive <letter>:`.
+    warning: str | None = None
     # A-05: when the job was created from a compressed archive, source_*
     # may describe the archive while the writer checkpoints the extracted
     # payload.  payload_size is the authoritative written length; origin_*
@@ -79,6 +83,9 @@ class JobManifest:
             state=str(data.get("state") or "queued"),
             checkpoint_bytes=int(data.get("checkpoint_bytes") or 0),
             error=data.get("error"),
+            warning=(
+                str(data["warning"]) if data.get("warning") else None
+            ),
             payload_size=int(payload_size) if payload_size is not None else None,
             origin_path=(
                 str(data["origin_path"]) if data.get("origin_path") else None

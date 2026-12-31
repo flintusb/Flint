@@ -110,6 +110,7 @@ class _FakeWriter:
             "eta_seconds",
             "phase",
             "verify_result",
+            "warning",
             "done",
         ):
             setattr(self, name, _Sig())

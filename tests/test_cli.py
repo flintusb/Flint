@@ -507,6 +507,40 @@ def test_run_worker_emits_flint_progress_lines(monkeypatch, capsys):
     assert "FLINT" in err and "42.5MB/s ETA 0s" in err
 
 
+def test_run_worker_collects_warning_signal(capsys):
+    """L13: a copy-complete warning emitted separately from done carries
+    the outcome unless done already supplied its own message."""
+    from PyQt6.QtCore import QCoreApplication, QThread, pyqtSignal
+
+    class _WarningWorker(QThread):
+        progress = pyqtSignal(float)
+        warning = pyqtSignal(str)
+        done = pyqtSignal(bool, str)
+
+        def __init__(self, ok: bool, message: str) -> None:
+            super().__init__()
+            self.ok = ok
+            self.message = message
+
+        def run(self) -> None:
+            self.warning.emit("tpm-warning")
+            self.msleep(5)
+            self.done.emit(self.ok, self.message)
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+    worker = _WarningWorker(True, "")
+    assert cli._run_worker(worker) == (True, "tpm-warning")
+    assert QCoreApplication.instance() is app
+    worker.wait()
+    worker = _WarningWorker(True, "done-message")
+    assert cli._run_worker(worker) == (True, "done-message")
+    worker.wait()
+    worker = _WarningWorker(False, "")
+    assert cli._run_worker(worker) == (False, "")
+    worker.wait()
+    capsys.readouterr()
+
+
 def test_run_worker_waits_for_thread_cleanup(capsys):
     from PyQt6.QtCore import QCoreApplication, QThread, pyqtSignal
 
@@ -614,6 +648,7 @@ def test_overview_lists_every_command(capsys):
     out = capsys.readouterr().out
     for name in (
         "flash",
+        "bypass-tpm",
         "queue",
         "flash-all",
         "deploy",
@@ -2409,6 +2444,11 @@ def test_queue_forwards_write_mode_and_bypass(tmp_path, monkeypatch, capsys):
         return True, ""
 
     monkeypatch.setattr(cli, "_run_worker", _capture)
+    # The fixture image is not Windows Setup media and the test machine's
+    # DISM WIM provider is not guaranteed; this test is only about option
+    # forwarding, not the bypass preflight itself.
+    monkeypatch.setattr("core.iso.has_boot_wim", lambda path: True)
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
     # The fixture image is not an ISO; A-07's fail-closed FAT32 check is
     # covered separately. This test is only about option forwarding.
     monkeypatch.setattr(cli, "_fat32_preflight", lambda *a, **k: None)
@@ -2445,6 +2485,527 @@ def test_queue_bypass_tpm_without_filecopy_fails(tmp_path, monkeypatch, capsys):
     assert ran == []
 
 
+def test_bypass_tpm_requires_drive(capsys):
+    rc = cli._cmd_bypass_tpm({})
+    assert rc == cli.EXIT_USAGE
+    assert "--drive" in capsys.readouterr().out
+
+
+def test_bypass_tpm_elevates_but_is_not_destructive(monkeypatch, capsys):
+    assert "bypass-tpm" not in cli._WRITE_OPTION_COMMANDS
+    from core import drives
+
+    called: list[list[str]] = []
+    signoffs: list[int] = []
+    monkeypatch.setattr(
+        cli, "ensure_elevated", lambda argv: called.append(list(argv)) or None
+    )
+    monkeypatch.setattr(cli, "_signoff", lambda: signoffs.append(1))
+    monkeypatch.setattr(cli, "_detect_drives", lambda *a, **k: _fake_drives())
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
+    real_isfile = os.path.isfile
+    monkeypatch.setattr(
+        cli.os.path,
+        "isfile",
+        lambda path: path == "E:\\sources\\boot.wim" or real_isfile(path),
+    )
+    patched: list[str] = []
+    monkeypatch.setattr(
+        "core.tpm_bypass.patch_boot_wim_on_usb",
+        lambda letter: patched.append(letter),
+    )
+
+    rc = cli.main(["--cli", "bypass-tpm", "--drive", "E"])
+
+    assert rc == cli.EXIT_OK
+    assert called, "bypass-tpm must request elevation"
+    assert signoffs == [], "non-destructive retry must not print write sign-off"
+    assert patched == ["E"]
+    assert "TPM bypass applied" in capsys.readouterr().out
+
+
+def test_bypass_tpm_preflight_failure_before_drive_lookup(monkeypatch, capsys):
+    enumerated: list[int] = []
+    monkeypatch.setattr(
+        cli,
+        "_detect_drives",
+        lambda *a, **k: enumerated.append(1) or _fake_drives(),
+    )
+    monkeypatch.setattr(
+        "core.tpm_bypass.preflight_error",
+        lambda: "TPM bypass requires DISM with WIM mounting support",
+    )
+
+    rc = cli._cmd_bypass_tpm({"drive": "E"})
+
+    assert rc == cli.EXIT_USAGE
+    assert "DISM" in capsys.readouterr().out
+    assert enumerated == []
+
+
+def test_bypass_tpm_missing_boot_wim_names_normalized_letter(
+    monkeypatch, capsys
+):
+    from core import drives
+
+    drive = dict(_fake_drives()[0], letters=["e:\\", "f:"])
+    monkeypatch.setattr(cli, "_detect_drives", lambda *a, **k: [drive])
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr(cli.os.path, "isfile", lambda path: False)
+
+    rc = cli._cmd_bypass_tpm({"drive": "ABC1234"})
+
+    assert rc == cli.EXIT_FAIL
+    out = capsys.readouterr().out
+    assert "sources\\boot.wim not found on E:" in out
+    assert "not Windows Setup media" in out
+
+
+def test_bypass_tpm_refuses_system_disk(monkeypatch, capsys):
+    from core import drives
+
+    drive = _fake_drives()[0]
+    monkeypatch.setattr(cli, "_detect_drives", lambda *a, **k: [drive])
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
+    monkeypatch.setattr(
+        drives,
+        "DriveDetector",
+        lambda: _FakeDetector({drive["physical_path"]}),
+    )
+
+    rc = cli._cmd_bypass_tpm({"drive": "E"})
+
+    assert rc == cli.EXIT_USAGE
+    assert "system disk" in capsys.readouterr().out
+
+
+def test_bypass_tpm_requires_mounted_volume_letter(monkeypatch, capsys):
+    from core import drives
+
+    drive = dict(_fake_drives()[0], letters=[], letter="")
+    monkeypatch.setattr(cli, "_detect_drives", lambda *a, **k: [drive])
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+
+    rc = cli._cmd_bypass_tpm({"drive": "ABC1234"})
+
+    assert rc == cli.EXIT_USAGE
+    assert "no mounted volume letter" in capsys.readouterr().out
+
+
+def test_bypass_tpm_patches_first_letter_with_boot_wim(
+    monkeypatch, capsys
+):
+    from core import drives
+
+    drive = dict(_fake_drives()[0], letters=["e:\\", "f:"])
+    monkeypatch.setattr(cli, "_detect_drives", lambda *a, **k: [drive])
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr(
+        cli.os.path,
+        "isfile",
+        lambda path: path.lower() == "f:\\sources\\boot.wim",
+    )
+    patched: list[str] = []
+    monkeypatch.setattr(
+        "core.tpm_bypass.patch_boot_wim_on_usb",
+        lambda letter: patched.append(letter),
+    )
+
+    rc = cli._cmd_bypass_tpm({"drive": "ABC1234"})
+
+    assert rc == cli.EXIT_OK
+    assert patched == ["F"]
+    out = capsys.readouterr().out
+    assert "RESULT ok" in out
+    assert "TPM bypass applied to sources\\boot.wim on F:" in out
+
+
+def test_bypass_tpm_patch_error_fails_with_cleanup_detail(
+    monkeypatch, capsys
+):
+    from core import drives
+    from core.tpm_bypass import TpmBypassError
+
+    monkeypatch.setattr(cli, "_detect_drives", lambda *a, **k: _fake_drives())
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr(cli.os.path, "isfile", lambda path: True)
+
+    def fail(letter):
+        raise TpmBypassError(
+            "TPM bypass could not patch sources\\boot.wim on E: boom; "
+            "Cleanup-WIM also failed"
+        )
+
+    monkeypatch.setattr("core.tpm_bypass.patch_boot_wim_on_usb", fail)
+
+    rc = cli._cmd_bypass_tpm({"drive": "E"})
+
+    assert rc == cli.EXIT_FAIL
+    out = capsys.readouterr().out
+    assert "TPM bypass could not patch" in out
+    assert "Cleanup-WIM also failed" in out
+
+
+def test_flash_copy_complete_warning_returns_warning_and_history(
+    tmp_path, monkeypatch, capsys
+):
+    from core import drives, history
+
+    image = tmp_path / "win.iso"
+    image.write_bytes(b"data")
+    drive = _fake_drives()[0]
+    monkeypatch.setattr(cli, "_detect_drives", lambda *a, **k: [drive])
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    warning = (
+        "TPM bypass could not patch sources\\boot.wim on E: boom. "
+        "Only the TPM bypass is missing \u2014 the copied image is intact."
+    )
+    monkeypatch.setattr(cli, "_run_worker", lambda worker: (True, warning))
+
+    rc = cli._cmd_flash(
+        {
+            "image": str(image),
+            "drive": "E",
+            "confirm": "ABC1234",
+            "verify": True,
+        }
+    )
+
+    assert rc == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "RESULT warning" in out
+    assert warning in out
+    entries = [
+        entry
+        for entry in history.load_history()
+        if entry.get("operation") == "flash"
+    ]
+    assert entries and entries[-1]["success"] is True
+    assert entries[-1]["verified"] is False
+
+
+def test_queue_copy_complete_warning_continues_and_returns_warning(
+    tmp_path, monkeypatch, capsys
+):
+    from core import drives
+
+    first = tmp_path / "one.iso"
+    second = tmp_path / "two.iso"
+    first.write_bytes(b"1")
+    second.write_bytes(b"2")
+    queue_file = tmp_path / "queue.txt"
+    queue_file.write_text(f"{first}\n{second}\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "_detect_drives", lambda *a, **k: _fake_drives())
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    started: list[str] = []
+
+    def _fake_run(worker):
+        started.append(worker.iso_path)
+        if len(started) == 1:
+            return True, "TPM bypass could not patch sources\\boot.wim on E: boom"
+        return True, ""
+
+    monkeypatch.setattr(cli, "_run_worker", _fake_run)
+
+    rc = cli._cmd_queue(
+        {"file": str(queue_file), "drive": "E", "confirm": "ABC1234"}
+    )
+
+    assert rc == cli.EXIT_OK
+    assert started == [str(first), str(second)]
+    out = capsys.readouterr().out
+    assert "RESULT warning" in out
+    assert "queue complete (2 images) with warnings" in out
+    assert "one.iso: TPM bypass could not patch" in out
+
+
+def test_flash_all_serial_warning_returns_warning(
+    tmp_path, monkeypatch, capsys
+):
+    from core import drives
+
+    image = tmp_path / "win.iso"
+    image.write_bytes(b"data")
+    monkeypatch.setattr(cli, "_detect_drives", _fake_drives)
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr(
+        cli,
+        "_run_worker",
+        lambda worker: (
+            True,
+            "TPM bypass could not patch sources\\boot.wim on E: boom",
+        ),
+    )
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    rc = cli._cmd_flash_all(
+        {"images": [str(image)], "confirm": "ARM", "timeout": "1"}
+    )
+
+    assert rc == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "RESULT warning" in out
+    assert "fleet complete: 1 drive(s) flashed with warnings" in out
+    assert "TPM bypass could not patch" in out
+
+
+def test_flash_all_parallel_warning_and_manifest_bypass_option(
+    tmp_path, monkeypatch, capsys
+):
+    from core import drives, jobs
+
+    image = tmp_path / "win.iso"
+    image.write_bytes(b"data")
+    first = _fake_drives()[0]
+    second = dict(
+        first,
+        physical_path=r"\\.\PHYSICALDRIVE4",
+        serial="DEF5678",
+        letter="F",
+        letters=["F"],
+    )
+    monkeypatch.setattr(cli, "_detect_drives", lambda *_: [first, second])
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr("core.paths.APP_DIR", tmp_path / "app")
+    monkeypatch.setattr("core.iso.has_boot_wim", lambda path: True)
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
+    monkeypatch.setattr(cli, "_fat32_preflight", lambda *a, **k: None)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    seen: list[tuple[str, bool]] = []
+
+    def _fake_run(worker):
+        seen.append((worker.target_fingerprint, worker.bypass_tpm))
+        return (
+            True,
+            "TPM bypass could not patch sources\\boot.wim on X: boom",
+        )
+
+    monkeypatch.setattr(cli, "_run_worker", _fake_run)
+
+    rc = cli._cmd_flash_all(
+        {
+            "images": [str(image)],
+            "confirm": "ARM",
+            "timeout": "1",
+            "parallel": "2",
+            "write-mode": "filecopy",
+            "bypass-tpm": True,
+        }
+    )
+
+    assert rc == cli.EXIT_OK
+    assert sorted(seen) == [("ABC1234", True), ("DEF5678", True)]
+    out = capsys.readouterr().out
+    assert "RESULT warning" in out
+    assert "fleet complete: 2 drive(s) flashed with warnings" in out
+    manifests = [
+        jobs.load_manifest(path)
+        for path in (tmp_path / "app" / "jobs").glob("*.json")
+    ]
+    assert len(manifests) == 2
+    assert all(m.options.get("bypass_tpm") is True for m in manifests)
+    assert all(m.state == "passed" and m.warning for m in manifests)
+
+
+def test_deploy_campaign_warning_is_persisted_and_reported(
+    tmp_path, monkeypatch, capsys
+):
+    from core import drives
+    from core.jobs import load_manifest
+
+    image = tmp_path / "win.iso"
+    image.write_bytes(b"data")
+    monkeypatch.setattr(cli, "_detect_drives", lambda *_: _fake_drives())
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr("core.paths.APP_DIR", tmp_path / "app")
+    warning = "TPM bypass could not patch sources\\boot.wim on E: boom"
+    monkeypatch.setattr(cli, "_run_worker", lambda worker: (True, warning))
+
+    rc = cli._cmd_deploy(
+        {
+            "images": [str(image)],
+            "drives": ["ABC1234"],
+            "confirm": "ARM",
+        }
+    )
+
+    assert rc == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "RESULT warning" in out
+    assert "deploy complete: 1 target(s) passed with warnings" in out
+    assert warning in out
+    manifests = [
+        load_manifest(path)
+        for path in (tmp_path / "app" / "jobs").glob("*.json")
+    ]
+    assert len(manifests) == 1
+    assert manifests[0].state == "passed"
+    assert manifests[0].warning == warning
+
+
+def test_deploy_run_honours_manifest_bypass_and_warning(
+    tmp_path, monkeypatch, capsys
+):
+    from core import drives
+    from core.jobs import (
+        JobManifest,
+        load_manifest,
+        save_manifest,
+        source_sha256,
+    )
+
+    image = tmp_path / "win.iso"
+    image.write_bytes(b"data")
+    app = tmp_path / "app"
+    jobs_dir = app / "jobs"
+    jobs_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        source_path=str(image),
+        source_size=image.stat().st_size,
+        source_sha256=source_sha256(image),
+        target_fingerprint="ABC1234",
+        target_size=16_000_000_000,
+        options={
+            "chunk_size": 8 * 1024 * 1024,
+            "verify_after_write": True,
+            "verify_sha256": True,
+            "bad_block_scan": False,
+            "bypass_tpm": True,
+        },
+        state="resumable",
+    )
+    path = jobs_dir / f"{manifest.job_id}.json"
+    save_manifest(path, manifest)
+    monkeypatch.setattr("core.paths.APP_DIR", app)
+    monkeypatch.setattr(cli, "_detect_drives", lambda *_: _fake_drives())
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr("core.iso.has_boot_wim", lambda source: True)
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
+    monkeypatch.setattr(cli, "_fat32_preflight", lambda *a, **k: None)
+    seen: list[tuple[bool, str]] = []
+    warning = "TPM bypass could not patch sources\\boot.wim on E: boom"
+
+    def _warning_run(worker):
+        seen.append((worker.bypass_tpm, worker.write_mode))
+        return True, warning
+
+    monkeypatch.setattr(cli, "_run_worker", _warning_run)
+
+    rc = cli._cmd_deploy(
+        {"run": True, "job": manifest.job_id, "write-mode": "filecopy"}
+    )
+
+    assert rc == cli.EXIT_OK
+    assert seen == [(True, "filecopy")]
+    out = capsys.readouterr().out
+    assert "RESULT warning" in out
+    assert "deployment job completed with warning" in out
+    loaded = load_manifest(path)
+    assert loaded.state == "passed"
+    assert loaded.warning == warning
+
+    monkeypatch.setattr(
+        cli, "_run_worker", lambda worker: (True, "")
+    )
+    rc = cli._cmd_deploy(
+        {"run": True, "job": manifest.job_id, "write-mode": "filecopy"}
+    )
+
+    assert rc == cli.EXIT_OK
+    assert "RESULT ok" in capsys.readouterr().out
+    loaded = load_manifest(path)
+    assert loaded.state == "passed"
+    assert loaded.warning is None
+
+
+def test_deploy_run_failure_clears_manifest_warning(
+    tmp_path, monkeypatch, capsys
+):
+    from core import drives
+    from core.jobs import (
+        JobManifest,
+        load_manifest,
+        save_manifest,
+        source_sha256,
+    )
+
+    image = tmp_path / "win.iso"
+    image.write_bytes(b"data")
+    app = tmp_path / "app"
+    jobs_dir = app / "jobs"
+    jobs_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        source_path=str(image),
+        source_size=image.stat().st_size,
+        source_sha256=source_sha256(image),
+        target_fingerprint="ABC1234",
+        target_size=16_000_000_000,
+        options={
+            "chunk_size": 8 * 1024 * 1024,
+            "verify_after_write": False,
+            "verify_sha256": True,
+            "bad_block_scan": False,
+        },
+        state="resumable",
+        warning="stale warning",
+    )
+    path = jobs_dir / f"{manifest.job_id}.json"
+    save_manifest(path, manifest)
+    monkeypatch.setattr("core.paths.APP_DIR", app)
+    monkeypatch.setattr(cli, "_detect_drives", lambda *_: _fake_drives())
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr(cli, "_run_worker", lambda worker: (False, "boom"))
+
+    rc = cli._cmd_deploy({"run": True, "job": manifest.job_id})
+
+    assert rc == cli.EXIT_FAIL
+    loaded = load_manifest(path)
+    assert loaded.state == "resumable"
+    assert loaded.error == "boom"
+    assert loaded.warning is None
+
+
+def test_deploy_status_includes_warning_in_text_and_json(
+    tmp_path, monkeypatch, capsys
+):
+    from core.jobs import JobManifest, save_manifest
+
+    app = tmp_path / "app"
+    jobs_dir = app / "jobs"
+    jobs_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        source_path="image.iso",
+        source_size=10,
+        source_sha256="a" * 64,
+        target_fingerprint="serial:ONE",
+        target_size=100,
+        state="passed",
+        warning="TPM bypass incomplete",
+    )
+    save_manifest(jobs_dir / f"{manifest.job_id}.json", manifest)
+    monkeypatch.setattr("core.paths.APP_DIR", app)
+
+    assert cli.main(["deploy", "--status"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert f"JOB {manifest.job_id} passed" in out
+    assert "warning=TPM bypass incomplete" in out
+
+    assert cli.main(["--json", "deploy", "--status"]) == cli.EXIT_OK
+    objects = [
+        json.loads(line) for line in capsys.readouterr().out.splitlines()
+    ]
+    payload = next(
+        obj for obj in objects if obj["type"] == "deployment_jobs"
+    )
+    record = next(j for j in payload["jobs"] if j["job"] == manifest.job_id)
+    assert record["warning"] == "TPM bypass incomplete"
+
+
 def test_deploy_forwards_write_mode_to_worker(tmp_path, monkeypatch, capsys):
     image = tmp_path / "a.iso"
     image.write_bytes(b"image")
@@ -2461,6 +3022,10 @@ def test_deploy_forwards_write_mode_to_worker(tmp_path, monkeypatch, capsys):
     seen: list[str] = []
 
     monkeypatch.setattr(cli, "_run_worker", lambda worker: seen.append(worker.write_mode) or (True, ""))
+    # Not real Windows Setup media and DISM is not guaranteed on the test
+    # machine: this test is only about write-mode forwarding.
+    monkeypatch.setattr("core.iso.has_boot_wim", lambda path: True)
+    monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
     # Not a real ISO: A-07's fail-closed FAT32 inspection is covered by its
     # own tests. This test is only about write-mode forwarding.
     monkeypatch.setattr(cli, "_fat32_preflight", lambda *a, **k: None)

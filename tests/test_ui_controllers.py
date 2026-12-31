@@ -83,3 +83,15 @@ def test_write_controller_owns_and_retires_worker_lifecycles(qapp):
     assert completed.stamp == stamp
     assert controller.hash_worker is None
     assert retired == [writer, hasher]
+
+
+def test_write_controller_resets_warning_between_writes(qapp):
+    controller = WriteController(retire=lambda _worker: None)
+    controller.warning = "stale copy-complete warning"
+    controller.prepare_write(
+        started=1.0,
+        payload=("image.iso",),
+        verification=False,
+        image="image.iso",
+    )
+    assert controller.warning is None

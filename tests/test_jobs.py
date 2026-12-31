@@ -41,6 +41,18 @@ def test_manifest_round_trip_is_versioned_and_atomic(tmp_path):
     assert source_sha256(source) == manifest.source_sha256
 
 
+def test_manifest_round_trip_preserves_copy_complete_warning(tmp_path):
+    _, manifest = _manifest(tmp_path)
+    manifest.warning = "TPM bypass could not patch sources\\boot.wim"
+    path = tmp_path / "jobs" / "job.json"
+
+    save_manifest(path, manifest)
+    loaded = load_manifest(path)
+
+    assert loaded.warning == manifest.warning
+    assert json.loads(path.read_text(encoding="utf-8"))["warning"] == manifest.warning
+
+
 def test_manifest_rejects_changed_source_or_target(tmp_path):
     _, manifest = _manifest(tmp_path)
     valid = {

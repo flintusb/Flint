@@ -127,6 +127,7 @@ class UsbWriter(QThread):
     phase = pyqtSignal(str)
     mode = pyqtSignal(str)
     note = pyqtSignal(str)
+    warning = pyqtSignal(str)
     verify_result = pyqtSignal(bool, str, dict)
     done = pyqtSignal(bool, str)
 
@@ -449,6 +450,14 @@ class UsbWriter(QThread):
             if self._cancel_requested():
                 self._finish_cancelled(manifest)
                 return
+            if self.bypass_tpm:
+                # Refuse before diskpart wipes the partition table: a
+                # non-Windows image or a machine without DISM's WIM provider
+                # can never complete the patch, and must fail while the
+                # target is still untouched.
+                problem = self._tpm_bypass_preflight_error()
+                if problem:
+                    raise OSError(problem)
             self._validate_before_partition()
             self.phase.emit("Preparing partition")
             letter = diskpart.prepare_partition(
@@ -498,9 +507,27 @@ class UsbWriter(QThread):
                 return
             if self.bypass_tpm:
                 self.phase.emit("Patching TPM bypass")
-                from core.tpm_bypass import patch_boot_wim_on_usb
+                from core.tpm_bypass import (
+                    TpmBypassError,
+                    patch_boot_wim_on_usb,
+                )
 
-                patch_boot_wim_on_usb(letter)
+                try:
+                    patch_boot_wim_on_usb(letter)
+                except Exception as exc:
+                    warning = str(exc) or type(exc).__name__
+                    if not isinstance(exc, TpmBypassError):
+                        warning = (
+                            "TPM bypass could not patch "
+                            f"sources\\boot.wim on {letter}: {warning}. "
+                            "Only the TPM bypass is missing \u2014 the "
+                            "copied image is intact and does not need to "
+                            "be rewritten. Retry the patch with "
+                            f"`flint bypass-tpm --drive {letter}:`."
+                        )
+                    logger.warning("TPM bypass after copy: %s", warning)
+                    self._finish_filecopy_warning(warning)
+                    return
                 self.note.emit(
                     "TPM / Secure Boot / RAM checks bypassed in boot.wim"
                 )
@@ -522,6 +549,18 @@ class UsbWriter(QThread):
                 manifest, str(exc) or "file copy failed"
             )
             raise
+
+    def _tpm_bypass_preflight_error(self) -> str | None:
+        """Problem that prevents ``--bypass-tpm`` from working, if any."""
+        from core import tpm_bypass
+
+        if not iso_mod.has_boot_wim(self.iso_path):
+            name = os.path.basename(self.iso_path)
+            return (
+                "TPM bypass needs Windows Setup media, but "
+                f"{name} has no sources\\boot.wim"
+            )
+        return tpm_bypass.preflight_error()
 
     def _load_filecopy_manifest(self) -> jobs.JobManifest | None:
         """Best-effort load of a pre-existing manifest; corrupt files are
@@ -545,6 +584,7 @@ class UsbWriter(QThread):
             return
         manifest.state = "resumable"
         manifest.error = error
+        manifest.warning = None
         try:
             jobs.save_manifest(self.manifest_path, manifest)
         except OSError:
@@ -566,6 +606,19 @@ class UsbWriter(QThread):
         self._save_filecopy_manifest(manifest, message)
         self._finished = True
         self.done.emit(False, message)
+
+    def _finish_filecopy_warning(self, message: str) -> None:
+        """Finish a copy that succeeded but could not complete its patch.
+
+        The drive has the full image on it and is bootable; only the
+        optional TPM bypass is missing. There is nothing to resume, so the
+        manifest is discarded and the write completes with a warning
+        instead of being reported as a failed flash.
+        """
+        self._discard_filecopy_manifest()
+        self.progress.emit(100.0)
+        self.warning.emit(message)
+        self._emit_done(True, message)
 
     def _finish_cancelled(
         self, manifest: jobs.JobManifest | None = None
@@ -667,6 +720,8 @@ class UsbWriter(QThread):
                         "verify_sha256": self.verify_sha256,
                         "bad_block_scan": self.bad_block_scan,
                     }
+                    if self.bypass_tpm:
+                        options["bypass_tpm"] = True
                     if os.path.isfile(self.manifest_path):
                         manifest = jobs.load_manifest(self.manifest_path)
                         if self.origin_sha256 is not None:
