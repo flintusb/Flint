@@ -32,7 +32,11 @@ ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 ES_DISPLAY_REQUIRED = 0x00000002
 
-TRANSIENT_ERRORS = frozenset({1117, 21, 31, 5, 1167})
+# ERROR_IO_DEVICE, ERROR_NOT_READY, ERROR_GEN_FAILURE, ERROR_ACCESS_DENIED,
+# ERROR_DEVICE_NOT_CONNECTED, ERROR_INVALID_FUNCTION (a USB storage stack
+# can return "incorrect function" once while it settles after a volume
+# dismount; live raw writes recovered on the next attempt).
+TRANSIENT_ERRORS = frozenset({1117, 21, 31, 5, 1167, 1})
 
 SECTOR_SIZE = 4096
 

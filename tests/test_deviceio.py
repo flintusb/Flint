@@ -15,7 +15,12 @@ from core import deviceio
 class _FakeKernel:
     """WriteFile that models an advancing file-pointer cursor."""
 
-    def __init__(self, capacity: int = 1 << 20, transient_failures: int = 0):
+    def __init__(
+        self,
+        capacity: int = 1 << 20,
+        transient_failures: int = 0,
+        transient_error: int = 1117,
+    ):
         self.target = bytearray()
         self.cursor = 0
         self.capacity = capacity  # most bytes accepted per call
@@ -23,6 +28,7 @@ class _FakeKernel:
         self.buffer_alignments: list[int] = []  # buffer address mod 4096
         self.error = 0
         self.transient_left = transient_failures
+        self.transient_error = transient_error
 
     def WriteFile(self, handle, buf, size, written_ptr, overlapped):
         self.calls.append(size)
@@ -34,7 +40,7 @@ class _FakeKernel:
         self.buffer_alignments.append(address % 4096)
         if self.transient_left > 0:
             self.transient_left -= 1
-            self.error = 1117  # ERROR_IO_DEVICE (transient)
+            self.error = self.transient_error
             return 0
         self.error = 0
         data = ctypes.string_at(address, size)
@@ -75,6 +81,18 @@ def test_transient_error_retries_full_buffer_without_loss(monkeypatch):
 
     assert bytes(fake.target) == payload
     assert fake.calls == [13, 13, 13]
+
+
+def test_invalid_function_is_retried_as_transient(monkeypatch):
+    """ERROR_INVALID_FUNCTION (1) can surface once while the USB stack
+    settles after a volume dismount; a retry must recover the write."""
+    fake = _FakeKernel(transient_failures=1, transient_error=1)
+    payload = b"after-dismount"
+
+    _write(monkeypatch, fake, payload, max_retries=3)
+
+    assert bytes(fake.target) == payload
+    assert fake.calls == [len(payload), len(payload)]
 
 
 def test_short_write_gives_up_with_oserror(monkeypatch):
