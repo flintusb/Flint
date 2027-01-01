@@ -4673,6 +4673,16 @@ class MainWindow(QMainWindow):
                         target_fingerprint=fingerprint,
                         target_size=target_size,
                         options=options,
+                        write_mode=str(
+                            writer_kwargs.get("write_mode", "auto") or "auto"
+                        ),
+                        filesystem=str(
+                            writer_kwargs.get("filesystem", "fat32") or "fat32"
+                        ),
+                        partition_scheme=str(
+                            writer_kwargs.get("partition_scheme", "auto")
+                            or "auto"
+                        ),
                         state="writing",
                     )
                     manifest_path = (

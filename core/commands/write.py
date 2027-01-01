@@ -724,6 +724,9 @@ def _cmd_flash_all(opts: dict[str, object]) -> int:
                             target_fingerprint=fingerprint,
                             target_size=capacity,
                             options=options,
+                            write_mode=str(opts.get("write-mode", "auto") or "auto"),
+                            filesystem=filesystem,
+                            partition_scheme=partition_scheme,
                             state="queued",
                         )
                         path = APP_DIR / "jobs" / f"{manifest.job_id}.json"

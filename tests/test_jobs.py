@@ -165,6 +165,24 @@ def test_manifest_still_loads_when_legacy_verification_bytes_present(tmp_path):
     assert not hasattr(loaded, "verification_bytes")
 
 
+def test_legacy_manifest_without_write_layout_loads_defaults(tmp_path):
+    """Manifests saved before the layout fields existed still load."""
+    _, manifest = _manifest(tmp_path)
+    payload = asdict(manifest)
+    for key in ("write_mode", "filesystem", "partition_scheme"):
+        payload.pop(key)
+    path = tmp_path / "legacy-layout.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = load_manifest(path)
+
+    assert (loaded.write_mode, loaded.filesystem, loaded.partition_scheme) == (
+        "auto",
+        "fat32",
+        "auto",
+    )
+
+
 # --- L10: prune_manifests --------------------------------------------------
 
 

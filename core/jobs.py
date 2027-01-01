@@ -44,6 +44,12 @@ class JobManifest:
     # bypass patch failure): the job passed, but the operator must retry the
     # patch with `flint bypass-tpm --drive <letter>:`.
     warning: str | None = None
+    # Write-layout choices persisted so ``deploy --run --job`` recreates the
+    # same writer setup without the operator having to repeat the flags.
+    # Older manifests omit these keys and fall back to the defaults.
+    write_mode: str = "auto"
+    filesystem: str = "fat32"
+    partition_scheme: str = "auto"
     # A-05: when the job was created from a compressed archive, source_*
     # may describe the archive while the writer checkpoints the extracted
     # payload.  payload_size is the authoritative written length; origin_*
@@ -86,6 +92,9 @@ class JobManifest:
             warning=(
                 str(data["warning"]) if data.get("warning") else None
             ),
+            write_mode=str(data.get("write_mode") or "auto"),
+            filesystem=str(data.get("filesystem") or "fat32"),
+            partition_scheme=str(data.get("partition_scheme") or "auto"),
             payload_size=int(payload_size) if payload_size is not None else None,
             origin_path=(
                 str(data["origin_path"]) if data.get("origin_path") else None

@@ -2794,6 +2794,8 @@ def test_flash_all_parallel_warning_and_manifest_bypass_option(
             "timeout": "1",
             "parallel": "2",
             "write-mode": "filecopy",
+            "filesystem": "ntfs",
+            "partition-scheme": "gpt",
             "bypass-tpm": True,
         }
     )
@@ -2809,6 +2811,11 @@ def test_flash_all_parallel_warning_and_manifest_bypass_option(
     ]
     assert len(manifests) == 2
     assert all(m.options.get("bypass_tpm") is True for m in manifests)
+    assert all(
+        (m.write_mode, m.filesystem, m.partition_scheme)
+        == ("filecopy", "ntfs", "gpt")
+        for m in manifests
+    )
     assert all(m.state == "passed" and m.warning for m in manifests)
 
 
@@ -2831,6 +2838,9 @@ def test_deploy_campaign_warning_is_persisted_and_reported(
             "images": [str(image)],
             "drives": ["ABC1234"],
             "confirm": "ARM",
+            "write-mode": "filecopy",
+            "filesystem": "ntfs",
+            "partition-scheme": "gpt",
         }
     )
 
@@ -2846,6 +2856,9 @@ def test_deploy_campaign_warning_is_persisted_and_reported(
     assert len(manifests) == 1
     assert manifests[0].state == "passed"
     assert manifests[0].warning == warning
+    assert manifests[0].write_mode == "filecopy"
+    assert manifests[0].filesystem == "ntfs"
+    assert manifests[0].partition_scheme == "gpt"
 
 
 def test_deploy_run_honours_manifest_bypass_and_warning(
@@ -2877,6 +2890,9 @@ def test_deploy_run_honours_manifest_bypass_and_warning(
             "bad_block_scan": False,
             "bypass_tpm": True,
         },
+        write_mode="filecopy",
+        filesystem="ntfs",
+        partition_scheme="gpt",
         state="resumable",
     )
     path = jobs_dir / f"{manifest.job_id}.json"
@@ -2887,21 +2903,26 @@ def test_deploy_run_honours_manifest_bypass_and_warning(
     monkeypatch.setattr("core.iso.has_boot_wim", lambda source: True)
     monkeypatch.setattr("core.tpm_bypass.preflight_error", lambda: None)
     monkeypatch.setattr(cli, "_fat32_preflight", lambda *a, **k: None)
-    seen: list[tuple[bool, str]] = []
+    seen: list[tuple[bool, str, str, str]] = []
     warning = "TPM bypass could not patch sources\\boot.wim on E: boom"
 
     def _warning_run(worker):
-        seen.append((worker.bypass_tpm, worker.write_mode))
+        seen.append(
+            (
+                worker.bypass_tpm,
+                worker.write_mode,
+                worker.filesystem,
+                worker.partition_scheme,
+            )
+        )
         return True, warning
 
     monkeypatch.setattr(cli, "_run_worker", _warning_run)
 
-    rc = cli._cmd_deploy(
-        {"run": True, "job": manifest.job_id, "write-mode": "filecopy"}
-    )
+    rc = cli._cmd_deploy({"run": True, "job": manifest.job_id})
 
     assert rc == cli.EXIT_OK
-    assert seen == [(True, "filecopy")]
+    assert seen == [(True, "filecopy", "ntfs", "gpt")]
     out = capsys.readouterr().out
     assert "RESULT warning" in out
     assert "deployment job completed with warning" in out
@@ -2912,15 +2933,76 @@ def test_deploy_run_honours_manifest_bypass_and_warning(
     monkeypatch.setattr(
         cli, "_run_worker", lambda worker: (True, "")
     )
-    rc = cli._cmd_deploy(
-        {"run": True, "job": manifest.job_id, "write-mode": "filecopy"}
-    )
+    rc = cli._cmd_deploy({"run": True, "job": manifest.job_id})
 
     assert rc == cli.EXIT_OK
     assert "RESULT ok" in capsys.readouterr().out
     loaded = load_manifest(path)
     assert loaded.state == "passed"
     assert loaded.warning is None
+
+
+def test_deploy_run_restores_write_layout_and_honours_cli_override(
+    tmp_path, monkeypatch, capsys
+):
+    from core import drives
+    from core.jobs import JobManifest, save_manifest, source_sha256
+
+    image = tmp_path / "win.iso"
+    image.write_bytes(b"data")
+    app = tmp_path / "app"
+    jobs_dir = app / "jobs"
+    jobs_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        source_path=str(image),
+        source_size=image.stat().st_size,
+        source_sha256=source_sha256(image),
+        target_fingerprint="ABC1234",
+        target_size=16_000_000_000,
+        options={
+            "chunk_size": 8 * 1024 * 1024,
+            "verify_after_write": False,
+            "verify_sha256": True,
+            "bad_block_scan": False,
+        },
+        write_mode="filecopy",
+        filesystem="exfat",
+        partition_scheme="mbr",
+        state="resumable",
+    )
+    save_manifest(jobs_dir / f"{manifest.job_id}.json", manifest)
+    monkeypatch.setattr("core.paths.APP_DIR", app)
+    monkeypatch.setattr(cli, "_detect_drives", lambda *_: _fake_drives())
+    monkeypatch.setattr(drives, "DriveDetector", lambda: _FakeDetector(set()))
+    monkeypatch.setattr(cli, "_fat32_preflight", lambda *a, **k: None)
+    seen: list[tuple[str, str, str]] = []
+
+    def _capture(worker):
+        seen.append(
+            (worker.write_mode, worker.filesystem, worker.partition_scheme)
+        )
+        return True, ""
+
+    monkeypatch.setattr(cli, "_run_worker", _capture)
+
+    rc = cli._cmd_deploy({"run": True, "job": manifest.job_id})
+
+    assert rc == cli.EXIT_OK
+    assert seen == [("filecopy", "exfat", "mbr")]
+    capsys.readouterr()
+
+    rc = cli._cmd_deploy(
+        {
+            "run": True,
+            "job": manifest.job_id,
+            "write-mode": "dd",
+            "filesystem": "ntfs",
+            "partition-scheme": "gpt",
+        }
+    )
+
+    assert rc == cli.EXIT_OK
+    assert seen[-1] == ("dd", "ntfs", "gpt")
 
 
 def test_deploy_run_failure_clears_manifest_warning(

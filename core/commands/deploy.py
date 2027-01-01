@@ -98,8 +98,17 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
             bypass_tpm = bool(
                 manifest.options.get("bypass_tpm") or opts.get("bypass-tpm")
             )
+            # A persisted job remembers the write layout it was created
+            # with; explicit CLI flags still override it on a re-run.
+            run_opts = dict(opts)
+            if not run_opts.get("write-mode"):
+                run_opts["write-mode"] = manifest.write_mode
+            if not run_opts.get("filesystem"):
+                run_opts["filesystem"] = manifest.filesystem
+            if not run_opts.get("partition-scheme"):
+                run_opts["partition-scheme"] = manifest.partition_scheme
             bypass_opts = (
-                {**opts, "bypass-tpm": True} if bypass_tpm else opts
+                {**run_opts, "bypass-tpm": True} if bypass_tpm else run_opts
             )
             bypass_error = _cli._bypass_tpm_error(bypass_opts, [source])
             if bypass_error:
@@ -178,9 +187,9 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
                     manifest.error = problem
                     save_manifest(path, manifest)
                     return _cli._result("fail", problem, _cli.EXIT_USAGE)
-                write_mode = _cli._effective_write_mode(opts, write_image)
-                filesystem = str(opts.get("filesystem", "fat32"))
-                partition_scheme = str(opts.get("partition-scheme", "auto"))
+                write_mode = _cli._effective_write_mode(run_opts, write_image)
+                filesystem = str(run_opts.get("filesystem", "fat32"))
+                partition_scheme = str(run_opts.get("partition-scheme", "auto"))
                 problem = _cli._fat32_preflight(write_image, filesystem, write_mode)
                 if problem:
                     manifest.state = "failed"
@@ -353,6 +362,9 @@ def _cmd_deploy(opts: dict[str, object]) -> int:
             target_fingerprint=fingerprint,
             target_size=capacity,
             options=options,
+            write_mode=str(opts.get("write-mode", "auto") or "auto"),
+            filesystem=filesystem,
+            partition_scheme=partition_scheme,
             state="queued",
         )
         path = APP_DIR / "jobs" / f"{manifest.job_id}.json"
