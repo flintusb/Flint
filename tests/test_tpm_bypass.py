@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,6 +14,37 @@ from core import tpm_bypass
 def test_patch_boot_wim_raises_when_missing(tmp_path: object) -> None:
     with pytest.raises(OSError, match="boot.wim not found"):
         tpm_bypass.patch_boot_wim_on_usb("Z")
+
+
+def test_make_writable_clears_readonly_attribute(tmp_path) -> None:
+    """ISO copies mark boot.wim read-only; DISM cannot mount it rw until
+    the bit is cleared."""
+    wim = tmp_path / "boot.wim"
+    wim.write_bytes(b"wim")
+    wim.chmod(stat.S_IREAD)
+    assert not os.access(wim, os.W_OK)
+
+    tpm_bypass._make_writable(str(wim))
+
+    assert os.access(wim, os.W_OK)
+    assert os.stat(wim).st_mode & stat.S_IWRITE
+
+
+@patch("core.tpm_bypass._unmount")
+@patch("core.tpm_bypass._inject_registry")
+@patch("core.tpm_bypass._mount")
+@patch("core.tpm_bypass._make_writable")
+@patch("core.tpm_bypass.os.path.isfile", return_value=True)
+def test_patch_boot_wim_clears_readonly_before_mount(
+    mock_isfile: MagicMock,
+    mock_writable: MagicMock,
+    mock_mount: MagicMock,
+    mock_inject: MagicMock,
+    mock_unmount: MagicMock,
+) -> None:
+    tpm_bypass.patch_boot_wim_on_usb("E")
+
+    mock_writable.assert_called_once_with("E:\\sources\\boot.wim")
 
 
 @patch("core.tpm_bypass._unmount")

@@ -25,6 +25,7 @@ poison the next one.
 
 import logging
 import os
+import stat
 import subprocess
 import tempfile
 import time
@@ -101,6 +102,24 @@ class TpmBypassError(OSError):
         self.cleanup_ok = cleanup_ok
 
 
+def _make_writable(path: str) -> None:
+    """Clear the read-only attribute copied from ISO media onto a USB file.
+
+    Files copied by robocopy from a mounted ISO inherit the ISO's read-only
+    attribute.  DISM refuses to mount a read-only ``boot.wim`` for modify
+    (``0xc1510111``), so the TPM-bypass patch would fail on every real
+    file-copy flash unless the bit is cleared first.  Best-effort: if the
+    file cannot be stat'd/chmod'd the subsequent DISM error still reports
+    the real failure.
+    """
+    try:
+        mode = os.stat(path).st_mode
+        if not mode & stat.S_IWRITE:
+            os.chmod(path, mode | stat.S_IWRITE)
+    except OSError:
+        logger.debug("could not clear read-only on %s", path, exc_info=True)
+
+
 def patch_boot_wim_on_usb(drive_letter: str) -> None:
     """Inject TPM bypass keys into ``boot.wim`` on the given USB drive.
 
@@ -124,6 +143,7 @@ def patch_boot_wim_on_usb(drive_letter: str) -> None:
             ),
             drive_letter,
         )
+    _make_writable(boot_wim)
 
     mount_dir = tempfile.mkdtemp(prefix="flint_wim_")
     failure: TpmBypassError | None = None
