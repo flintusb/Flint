@@ -2,8 +2,9 @@
 
 Write disk images to USB drives on Windows 10/11, then verify that every byte was written correctly.
 
-**Current release: 2.1.12** — fail-closed source and clone identity checks,
-reliable worker cleanup, durable backup reporting, and accurate scan results.
+**Current release: 2.1.13** — TPM-bypass preflight and copy-complete
+warnings, retryable `bypass-tpm` command, persisted deploy job layout, exact
+drive identity, safer backups, and resilient raw USB writes.
 
 [![Release](https://img.shields.io/github/v/release/flintusb/Flint)](https://github.com/flintusb/Flint/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/flintusb/Flint/total)](https://github.com/flintusb/Flint/releases)
